@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+
+from dataclasses import dataclass
+import errno
+import os
+import sys
+import re
+import stat
+from contextlib import contextmanager
+from subprocess import run, CalledProcessError, PIPE
+from typing import Callable, Literal
+from uuid import uuid4
+
+import header
+import cli
+import native
+
+args = cli.parser.parse_args()
+
+@dataclass
+class RevdsetupError(Exception):
+	message: str
+	code: int = 1
+
+def warning(message: str):
+	print("warning:", message, file=sys.stderr, flush=True)
+
+# GENERAL UTILITIES
+
+def ceil_idiv(n: int, d: int):
+	return (n+d-1) // d
+
+def safe_fullmatch(pattern: str, string: str):
+	if m := re.fullmatch(pattern, string):
+		return m
+	raise AssertionError(f"{string!r} does not match /{pattern}/")
+
+def parse_size(x: str, label: str):
+	if not (m := re.fullmatch(r'(\d*)([KMG]?)', x)):
+		raise RevdsetupError(f'Invalid {label} {x!r}')
+	return int(m.group(1)) * { '': 1, 'K': 2, 'M': 2*1024, 'G': 2*1024**2 }[m.group(2)]
+
+def format_size_human(sectors: int):
+	size = sectors/2
+	factor = 1
+	while factor < 5 and round(size) >= 10000:
+		size /= 1024
+		factor += 1
+	size = (
+		f'{size:.2f}' if size < 100 else
+		f'{size:.1f}' if size < 1000 else
+		f'{size:.0f}'
+	)
+	unit = ('B', 'KiB', 'MiB', 'GiB', 'PiB', 'TiB')[factor]
+	return f'{size} {unit}'
+
+def format_size(sectors: int):
+	return f'{sectors} sectors ({format_size_human(sectors)})'
+
+# I/O UTILITIES
+
+def check_dm_env():
+	global rev_target_version
+
+	if sys.platform != 'linux':
+		raise RevdsetupError("'cryptsetup open' currently only supports Linux")
+
+	# FIXME: warn if kernel is too old
+
+	try:
+		out = run(['dmsetup', 'target-version', 'reversed'], check=True, stdout=PIPE, text=True)
+		rev_target_version = tuple(map(int, safe_fullmatch(r'reversed +v(\d+)\.(\d+)\.(\d+)\n', out.stdout).groups()))
+	except (CalledProcessError, OSError) as exc:
+		raise RevdsetupError(
+			f"Failed to retrieve version of the reversed DM target ({exc}). "
+			"'revdsetup open' requires the kernel to be compiled with support for the 'reversed' DM target."
+		) from exc
+
+def fmt_rdev(x: int):
+	return f'{x>>8}:{x&0xFF}'
+def parse_rdev(x: str):
+	major, minor = map(int, safe_fullmatch(r'(\d{1,3}):(\d{1,3})', x).groups())
+	assert minor < 0x100
+	return major << 8 | minor
+
+# a limitation of flock(2) is that it's oblivious to uses of the same device
+# through a different device node (though creating multiple device nodes for a device
+# is quite rare a setup)
+@contextmanager
+def lock_file(fd: int, label: str, exclusive: bool):
+	def enter(fd: int, label: str, exclusive: bool):
+		if sys.platform != 'linux':
+			return # FIXME: BSD should also support flock(2)
+		flag = native.LOCK_EX if exclusive else native.LOCK_SH
+		try:
+			native.flock(fd, native.LOCK_NB | flag)
+			return True
+		except BlockingIOError as exc:
+			assert exc.errno == errno.EWOULDBLOCK
+		if not exclusive:
+			warning(f'{label} is locked by another task.')
+		elif args.force_open:
+			warning(f'{label} is locked by another task; proceeding anyway without a lock (--force-open).')
+		else:
+			print(f'{label} is locked by another task, waiting for it to finish...', flush=True, file=sys.stderr)
+			native.flock(fd, flag)
+			return True
+
+	# TODO: assert not entered more than once concurrently
+	do_unlock = enter(fd, label, exclusive)
+	try:
+		yield
+	finally:
+		if do_unlock:
+			native.flock(fd, native.LOCK_UN)
+
+def lsof(criteria: Callable[[str], bool | None], procfs_root: str = '/proc'):
+	flags = os.O_RDONLY | os.O_CLOEXEC
+	try:
+		self_pid = os.getpid()
+		procfs = os.open(procfs_root, flags | os.O_DIRECTORY)
+		checked_files: dict[str, bool | None] = {}
+		for dname in os.listdir(procfs):
+			if not dname.isdecimal(): continue
+			pid = int(dname)
+			if pid == self_pid: continue
+			try:
+				pidfds = os.open(dname + '/fd', flags | os.O_DIRECTORY, dir_fd=procfs)
+			except PermissionError | FileNotFoundError:
+				continue
+			for fname in os.listdir(pidfds):
+				_fd_val = int(fname)
+				try:
+					fd_target = os.readlink(fname, dir_fd=pidfds)
+				except PermissionError | FileNotFoundError:
+					continue
+				if fd_target[0] != '/': continue
+				value = checked_files.get(fd_target)
+				if value == None:
+					value = checked_files[fd_target] = criteria(fd_target)
+				if not value: continue
+				try:
+					with open(os.open(dname + '/comm', flags, dir_fd=procfs), 'rb') as f:
+						comm = f.read()[:-1]
+				except (PermissionError, FileNotFoundError):
+					break
+				yield pid, comm
+				break
+			os.close(pidfds)
+		os.close(procfs)
+	except OSError as exc:
+		warning(f'Failed to check procfs: {exc}')
+
+class BlockDev:
+	def __init__(self, path: str, read_only: bool, role: Literal['container', 'drive']):
+		self.path = path
+		self.read_only = read_only
+		self.role = role
+		role_desc = { 'container': 'volume device', 'drive': 'whole drive device' }[self.role]
+		self.label = f'{role_desc} {self.path!r}'
+		self.open_flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_CLOEXEC
+		try:
+			self.fd = os.open(path, self.open_flags)
+		except OSError as exc:
+			raise RevdsetupError(f'Failed to open {path!r}: {exc}') from exc
+
+		self.stats = os.stat(self.fd)
+		isbdev = stat.S_ISBLK(self.stats.st_mode)
+		isreg = stat.S_ISREG(self.stats.st_mode)
+		if not (isbdev or isreg):
+			raise RevdsetupError(f'File {path!r} is not a block device or a regular file')
+		self.isbdev = isbdev
+
+		try:
+			# we want blockdev for its platform and file fallback support, but its -- support is broken
+			# and it offers NO WAY of operating on an already open filesystem, it wants a path to open...
+			self.size = int(run(['blockdev', '--getsz', '/dev/fd/0'], stdin=self.fd, check=True, stdout=PIPE, text=True).stdout)
+			if args.block_size != None:
+				pbsz = args.block_size * 512
+			elif isbdev:
+				pbsz = int(run(['blockdev', '--getpbsz', '/dev/fd/0'], stdin=self.fd, check=True, stdout=PIPE, text=True).stdout)
+			else:
+				pbsz = os.statvfs(self.fd).f_bsize
+			assert pbsz % 512 == 0
+			self.block_size = pbsz // 512
+		except (CalledProcessError, OSError) as exc:
+			raise RevdsetupError(f"Failed to retrieve size and block size of {self.path!r}: {exc}") from exc
+
+		if not (self.block_size > 0):
+			raise RevdsetupError(f"Invalid reported block size of {self.path!r}: {self.block_size}")
+		if self.block_size.bit_count() != 1:
+			warning(f"Reported block size of {self.path!r} is not a power of two: {self.block_size}")
+		if self.size % self.block_size != 0:
+			warning(f"Reported size of {self.path!r} is not a multiple of the reported block size!")
+
+		if role == 'container':
+			self.drive_loaded = False
+
+	@contextmanager
+	def reserve(self):
+		with lock_file(self.fd, self.label, exclusive=not self.read_only):
+			self.warn_lsof()
+
+			fd, do_close = self.fd, False
+			try:
+				# for read only operations we don't care about O_EXCL; that's mostly used
+				# to detect kernel users, which have no reason to write to the metadata
+				if self.read_only and self.role != 'drive':
+					fd, do_close = os.open(f'/dev/fd/{fd}', self.open_flags | os.O_EXCL), True
+			except OSError as exc:
+				if exc.errno == errno.EBUSY:
+					reason = f'{self.label} already in use'
+					if self.role == 'container' and not args.force_open:
+						reason += ' (note that revdsetup does not yet support online operations)'
+				else:
+					reason = f'Failed to reopen {self.label} exclusively: {exc}'
+				if args.force_open:
+					warning(f'{reason}; proceeding anyway (--force-open)')
+				else:
+					raise RevdsetupError(reason) from exc
+			try:
+				yield fd
+			finally:
+				if do_close:
+					os.close(fd)
+
+	def warn_lsof(self):
+		if sys.platform != 'linux' or args.no_lsof:
+			return
+		stats = self.stats
+		def criteria(path2: str):
+			try:
+				stats2 = os.stat(path2)
+			except FileNotFoundError:
+				return
+			except PermissionError:
+				return False
+			if stat.S_IFMT(stats2.st_mode) != stat.S_IFMT(stats.st_mode):
+				return False
+			if self.isbdev:
+				return stats2.st_rdev == stats.st_rdev
+			return stats2.st_ino == stats.st_ino and stats2.st_dev == stats.st_dev
+		other_pids = list(lsof(criteria))
+		if not other_pids:
+			return
+		other_pids_str = ', '.join( f'{pid} {repr(comm)[1:]}' for pid, comm in other_pids )
+		warn_text = f"Other processes have {self.label} open: {other_pids_str}."
+		if self.role == 'drive':
+			warn_text += " Make sure NOT to overwrite the partition table with an older copy, as this would effectively undo revdsetup's changes and possibly result in loss of data."
+		warning(warn_text)
+
+	def open_whole_drive(self):
+		'''
+		only available on container devices. look up the partition number and position of 'self'
+		within its drive, locate and open the device for the whole drive
+		'''
+		assert self.role == 'container' and not args.no_part_table
+		if self.drive_loaded: return self.drive
+
+		not_partition_message = (
+			"Not a partition device. It is recommended to create REVD volumes directly on partitions whenever possible. "
+			"For more complex setups, --no-part-table is needed."
+		)
+		if not self.isbdev:
+			raise RevdsetupError(not_partition_message)
+
+		try:
+			self.sysfs_dir = os.open(f'/sys/dev/block/{fmt_rdev(self.stats.st_rdev)}', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+		except OSError as exc:
+			raise RevdsetupError(f'Failed to access sysfs directory: {exc}') from exc
+
+		# FIXME: support for the fake partition devices created by kpartx
+		try:
+			fd = os.open('start', os.O_RDONLY | os.O_CLOEXEC, dir_fd=self.sysfs_dir)
+		except OSError as exc:
+			if exc.errno == errno.ENOENT:
+				raise RevdsetupError(not_partition_message) from exc
+			raise RevdsetupError(f'Failed to read partition start: {exc}') from exc
+		with open(fd, 'rb') as f:
+			self.part_start = int(f.read())
+
+		try:
+			fd = os.open('../dev', os.O_RDONLY | os.O_CLOEXEC, dir_fd=self.sysfs_dir)
+		except OSError as exc:
+			raise RevdsetupError(f'Failed to read whole drive device number: {exc}') from exc
+		with open(fd, 'rb') as f:
+			whole_drive_rdev = f.read().strip().decode('ascii')
+		assert whole_drive_rdev == fmt_rdev(parse_rdev(whole_drive_rdev))
+		try:
+			self.drive = BlockDev(f'/dev/block/{whole_drive_rdev}', False, 'drive')
+		except RevdsetupError as exc:
+			raise RevdsetupError(f'Failed to open whole drive: {exc.message}') from exc
+		if self.drive.block_size != self.block_size:
+			raise RevdsetupError(f"Different reported physical block size for whole drive ({self.drive.block_size}) than partition ({self.block_size})")
+
+		self.drive_loaded = True
+		return self.drive
+
+	@contextmanager
+	def edit_partition_table(self):
+		try:
+			with self.open_whole_drive().reserve():
+				# TODO: read and parse PT
+				yield pt
+				# TODO: write PT
+		except RevdsetupError as exc:
+			raise RevdsetupError(f"Failed to update partition table: {exc.message}") from exc
+
+# MAIN LOGIC
+
+def read_header():
+	if container.size < 1:
+		raise RevdsetupError(f'{container.label} too small!')
+	try:
+		block = os.pread(container.fd, 512, (container.size - 1) * 512)
+	except OSError as exc:
+		raise RevdsetupError(f'Failed to read header block: {exc}') from exc
+	assert len(block) == 512
+	try:
+		return header.decode_header_sector(block)
+	except ValueError as exc:
+		raise RevdsetupError(f'Failed to parse header block: {exc.args[0]}') from exc
+
+def write_header(hd: header.HeaderPayload):
+	header_offset = container.size - 1
+	try:
+		ret = os.pwrite(container.fd, header.encode_header_sector(hd), header_offset * 512)
+		assert ret == 512
+		if hd.use_sentinel:
+			ret = os.pwrite(container.fd, header.encode_sentinel_sector(header_offset, hd), 0)
+			assert ret == 512
+	except OSError as exc:
+		raise RevdsetupError(f'Failed to write header block(s): {exc}') from exc
+
+def command_format():
+	if args.expected_size != None and container.size != args.expected_size:
+		raise RevdsetupError(
+			f"The passed device's size ({container.size} sectors) does not match --expected-size. "
+			"If you were instructed to resize the partition, check that you did so correctly and that the "
+			"changes took effect on the partition device (you might need to run partprobe)."
+		)
+
+	chunk_size, migrate, padding_start, padding_end, use_sentinel = args.chunk_size, args.migrate, args.padding_start, args.padding_end, not args.no_sentinel
+
+	uuid = args.uuid or uuid4()
+	inner_type, label = args.inner_type, args.label
+
+	chunk_size = parse_size(chunk_size, 'chunk size')
+	if not chunk_size:
+		raise RevdsetupError('Chunk size cannot be zero')
+	if chunk_size.bit_count() != 1:
+		warning('Chunk size is not a power of 2')
+	if chunk_size % container.block_size:
+		warning(f"Chunk size is not a multiple of the device's physical block size ({container.block_size} sectors)")
+
+	if migrate:
+		if padding_start == None:
+			padding_start = 0
+		if padding_end == None:
+			padding_end = -(-(container.size - padding_start) % chunk_size)
+	else:
+		if padding_end == None:
+			padding_end = 1
+		if padding_start == None:
+			contents_size = container.size - padding_end - int(use_sentinel)
+			padding_start = int(use_sentinel) + contents_size % chunk_size
+
+	if padding_start % container.block_size:
+		warning(f"Storage contents not aligned with device's physical block size ({container.block_size} sectors)")
+	storage_sectors = container.size - padding_start - padding_end
+	if storage_sectors < 0:
+		raise RevdsetupError(f'{container.label} is too small to accommodate a REVD volume of the selected layout.')
+	if storage_sectors < 4:
+		warning(
+			f"REVD volumes can only be resized in steps of their chunk size, and the volume in its current size carries only a few chunks. "
+			"Consider lowering the chunk size."
+		)
+	if storage_sectors % chunk_size:
+		raise RevdsetupError('Content storage length must be a multiple of --chunk-size (check --padding-start and --padding-end)')
+
+	if not args.allow_nesting and migrate and padding_start >= 0:
+		payload_header = os.pread(container.fd, len(header.MAGIC), padding_start * 512)
+		assert len(payload_header) == len(header.MAGIC)
+		if payload_header == header.MAGIC:
+			raise RevdsetupError(
+				"Refusing to create a REVD volume containing what appears to be another REVD volume (did you run format --migrate twice?). "
+			    "Pass --allow-nesting to override this check."
+			)
+
+	if not migrate and not args.yes_lose_data:
+		while input('The passed device will be formatted as a REVD volume WITHOUT preserving existing data. Confirm? ').lower() not in {'y', 'yes'}:
+			pass
+
+	used_start_sectors = int(use_sentinel)
+	used_end_sectors = 1
+
+	enlarge_start = ceil_idiv(-max(padding_start - used_start_sectors, 0), container.block_size)
+	enlarge_end = ceil_idiv(-max(padding_end - used_end_sectors, 0), container.block_size)
+	if enlarge_start or enlarge_end:
+		new_padding_start = padding_start + enlarge_start * container.block_size
+		new_padding_end = padding_end + enlarge_end * container.block_size
+		new_size = container.size + (enlarge_start + enlarge_end) * container.block_size
+		requirements = ' and '.join(
+			f'{n} blocks towards the {side}' for n, side in ((enlarge_start, 'left'), (enlarge_end, 'end')) if n
+		)
+		if args.no_part_table:
+			extra_opts = " ".join([
+				f'--expected-size={new_size}'
+				f'--padding-start={new_padding_start}',
+				f'--padding-end={new_padding_end}',
+			])
+			raise RevdsetupError(
+				f"The selected layout requires the partition to be enlarged by {requirements}, "
+				"but --no-part-table was passed, so revdsetup will not edit the partition table for you. "
+				f"Enlarge the partition exactly as instructed and invoke this command again with extra options `{extra_opts}`. "
+				f"Keep in mind 'block' here is {container.block_size*512} bytes, but your partition table editor might use different units."
+			)
+		print(f'Partition will be enlarged by {requirements}.', flush=True)
+		container.edit_partition_table().__enter__()
+		# TODO: block size must at least be a multiple of PT units. if not equal, just warn. if not multiple, error out indicating the mismatch and maybe mention --block-size to override.
+		# TODO: enlarge partition but do not yet write PT. instead, create and open excess partition devices.
+		raise RevdsetupError("Partition table editing not implemented yet, please pass --no-part-table for now")
+
+	assert padding_start >= 0 and padding_end >= 0
+	assert (container.size - padding_start - padding_end) % chunk_size == 0
+
+	# TODO: unless no_part_table or no changes/queries needed: load partition table, but if it fails, log only a warning.
+	#       grab inner_type if --migrate, change part type unless --no-part-type <-- (check cli for exact semantics) (warn if --migrate and part type is already revdsetup)
+
+	# expand content storage in steps of chunk_size (so that alignment does not change) filling as many unused sectors as possible,
+	# and recalculate storage_sectors. however, this expansion must only append to the exposed contents, never prepend
+	data_phys_start = padding_start
+	padding_start = used_start_sectors + (padding_start - used_start_sectors) % chunk_size
+	padding_end = used_end_sectors + (padding_end - used_end_sectors) % chunk_size
+	storage_sectors = container.size - padding_end - padding_start
+	linear_sectors = container.size - padding_end - data_phys_start
+	assert storage_sectors % chunk_size == 0 and linear_sectors % chunk_size == 0
+	storage_chunks = storage_sectors // chunk_size
+	linear_chunks = (linear_sectors // chunk_size) if migrate else 0
+
+	write_header(header.HeaderPayload(
+		padding_blocks=padding_end - used_end_sectors,
+		use_sentinel=use_sentinel,
+		chunk_size=chunk_size,
+		mapped_size=storage_chunks,
+		linear_region_start=0,
+		linear_region_size=linear_chunks,
+		uuid=uuid, inner_type=inner_type, label=label or '',
+	))
+
+	# TODO: if a partition table update remains, fsync container device(s), then write partition table + close all partition devices + refresh them
+
+try:
+	if args.command == 'open':
+		check_dm_env()
+
+	# despite 'open' not needing to write to the device, we open it in read-write mode
+	# to get exclusive locking, as we *will* modify kernel state and the lock protects both.
+	container = BlockDev(args.device, args.command == 'info', 'container')
+	container.reserve().__enter__()
+
+	if args.command == 'format':
+		command_format()
+		exit()
+
+	hd = read_header()
+	hd_pos = container.size - 1
+
+	used_chunks = max(hd.mapped_size, hd.linear_region_start + hd.linear_region_size)
+	payload_end = hd_pos - hd.padding_blocks
+	payload_start = payload_end - used_chunks * hd.chunk_size
+	volume_max_start = payload_start - int(hd.use_sentinel)
+	def format_chunks(chunks: int):
+		return f'{chunks} chunks ({format_size_human(chunks*hd.chunk_size)})'
+
+	if args.command == 'info':
+		print(f'REVD volume header @ {hd_pos}:')
+		fields: list[tuple[str, object] | None] = [
+			('Chunk size:', format_size(hd.chunk_size)),
+			('Use sentinel:', { False: 'no', True: 'yes' }[hd.use_sentinel]),
+			('Padding blocks:', format_size(hd.padding_blocks)),
+			None, # separator
+			('UUID:', hd.uuid),
+			('Label:', repr(hd.label)),
+			('Inner type:', hd.inner_type or '-'),
+			None, # separator
+			('Contents size:', format_chunks(hd.mapped_size)),
+			('Linear range:', f'{format_chunks(hd.linear_region_size)} @ chunk {hd.linear_region_start}' if hd.linear_region_size else 'none'),
+			None, # separator
+			('Unused start space:', format_size(max(volume_max_start, 0))),
+			('Content storage:', f'sectors [{payload_start}..{payload_end})'),
+		]
+		label_size = max(len(f[0]) for f in fields if f)
+		for f in fields:
+			if not f:
+				print()
+				continue
+			label, value = f
+			print(f'  {label.ljust(label_size)} {value}')
+		print()
+
+	if volume_max_start < 0:
+		raise RevdsetupError(
+			f"REVD volume is invalid: its size is {format_size(container.size - volume_max_start)}, but the passed device is {format_size(-volume_max_start)} shorter. "
+			"Either you've incorrectly resized its enclosing partition causing some of the data to be lost, or there's a bug in revdsetup."
+		)
+	# don't warn if there's less than a chunk of unused space, because user might want to force
+	# the start point at a specific position while having the REVD volume use all the space it can
+	if volume_max_start >= hd.chunk_size:
+		warning(
+			f"The device's first {format_size(volume_max_start)} are not part of the REVD volume; the enclosing partition can be resized to shed off this unused space, or the REVD volume can be grown to use it. "
+			"`revdsetup resize` will by default do both of these things for you, but it's possible it got interrupted. Run again to fix. "
+			"(It's safe to use the REVD volume in the meantime.)"
+		)
+	if hd.mapped_size < used_chunks:
+		warning(
+			f"Content storage is {format_chunks(used_chunks)} on drive, but only its first {format_chunks(hd.mapped_size)} are accessible/valid. "
+			"This means the REVD volume is in the middle of a shrink operation that requires moving some data; use `revdsetup resize` to resume or cancel it. "
+			"(It's safe to use the REVD volume in the meantime.)"
+		)
+
+	if args.command == 'info':
+		exit()
+
+	# if args.command in {'format'} and not :
+	# 	try:
+
+	# 	except RevdsetupError as exc:
+	# 		raise RevdsetupError(f'This subcommand requires ') from exc
+
+except RevdsetupError as exc:
+	print("error:", exc.message, file=sys.stderr)
+	exit(exc.code)

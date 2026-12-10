@@ -80,6 +80,7 @@ HEADER_SIZE = Struct(HEADER_FMT).size
 @dataclass
 class HeaderPayload:
     chunk_size: int
+    ''' amount of 512-byte sectors per chunk '''
 
     uuid: UUID
     inner_type: UUID | None

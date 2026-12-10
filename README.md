@@ -1,0 +1,42 @@
+# revdsetup
+
+This is a lightweight storage layer (like LUKS or LVM) with a simple objective: allowing the *start point* of a partition to move efficiently, rather than the *end point*. In a dual-boot setup, using this layer on the last partition allows you to easily change the split of space given to each OS.
+
+## Background
+
+Almost all volume types only allow setting their end point when resizing (changing the amount of free space that follows). This means once you've partitioned a drive, it's not possible to change the split of space available to each volume: you could easily resize the first partition, but the remaining one(s) cannot fill the empty space without a re-format or mass-move, which is slow, risky and trashes the drive's lifespan.
+
+revdsetup offers a simple, somewhat silly, solution to this problem for dual boot setups (or in general, pairs of partitions): an intermediate layer that exposes physical storage in reverse. That way, when the *end point* of logical storage moves, the effect on physical storage is that it's the *start point* that does. The work of changing the split thus reduces to resizing both filesystems appropriately. Here's an example:
+
+![Simple example diagram showing a dual-boot setup. The second filesystem is inside a REVD volume, and the steps to move the split to the left are shown. First, the first filesystem is shrunk, leaving empty space between the two partitions. Then, the REVD partition is grown to fill this empty space. This causes a bunch of free space to appear following the second filesystem, which can then be grown to fill it.](./assets/simple_example.png)
+
+The actual details are a bit more complicated. Many storage controllers have read-ahead optimizations: when they detect consecutive blocks being read in sequence, they prepare the next blocks ahead of time. Unfortunately these rarely trigger in reverse. revdsetup mitigates this by splitting the payload in big *chunks* of data, and reversing the order of these chunks rather than every individual sector.
+
+## Usage
+
+> [!WARNING]
+> revdsetup is in the proof-of-concept stage. Although I've put some decent effort into preventing fatal usage mistakes, it might have bugs. It might lose your data. Make your backups. See also the last section.
+
+**Basic usage.** revdsetup works similarly to cryptsetup: you format a new REVD volume with `revdsetup format`, then open it with `revdsetup open`. This makes a new virtual device appear, where you place your stuff (maybe you'd directly format and mount a FS here, or it could be a LUKS or LVM volume). The benefit is `revdsetup resize`, which instantly changes the size of this virtual device *moving the REVD volume's start point* by the same amount. By default it also updates the partition bounds to reflect the changes.
+
+**Migration.** You can migrate an existing setup to revdsetup with no upfront work. Passing the `--migrate` flag to `revdsetup format` makes it so that once formatting is done, the device created by `revdsetup open` has the same contents as the partition passed to `revdsetup format` previously did (the partition is grown a tiny bit to make space for metadata, so it should have some free space around it). `revdsetup resize` will still be instant until you shrink past the size the partition had at format time. For example, if `format --migrate` was called on a 100GB partition, a resize to 110GB is instant. Following up with a shrink to 100GB is also instant. But a further shrink to 90GB will move 10GB of data to the start of the REVD volume.
+
+## Install / status
+
+Although revdsetup does most of the work in userspace, it does require a small addition to the kernel for the hot path: a `reversed` device-mapper target that works much like [`linear`](https://docs.kernel.org/admin-guide/device-mapper/linear.html) but exposes the blocks in reversed order. I think this target is simple and has some uses beyond revdsetup, so ideally I'd try to see if upstream is willing to take it in... but for now, you can find the kernel patch in `dm-reversed.patch`. <!-- FIXME --> It should be possible to offer it as an out-of-tree module, which should be easier to install, but it hasn't been done yet.
+
+Right now, revdsetup is implemented in Python. There are no Python dependencies, but the commands `dmsetup` (from LVM) and `blockdev` (from util-linux) must be available at runtime. `dmsetup` (and the `reversed` DM target) is only required for `revdsetup open`. <!-- FIXME: list minimally supported python version -->
+
+Online resizing (i.e. resizing a volume while it's open) is not implemented yet. And due to limitations of kernel APIs, revdsetup can't do all the steps anyway (in particular, partitions can't be resized from their start point while in use). So you need to close the REVD volume with `dmsetup remove` (unmounting it first, if necessary) before calling `revdsetup resize` on it.
+
+Ideally I'd want to migrate it to C or Rust and remove these two command dependencies (we would use libdevmapper directly) but I am: depressed. Also, despite the code's basic provisions for non-Linux platforms, the code is currently untested (and probably broken) in those. It assumes an environment with `/dev/fd` and (for optional features) `/dev/block`, `/sys/dev/block` and `/proc`.
+
+Both the CLI and the implementation are designed to be idempotent and safely interruptible: running a command twice does nothing, and an interrupted command can be invoked again to complete remaining work. Devices are fsync'ed as needed to ensure the drive/volume is never left in an inconsistent state. `revdsetup format --migrate` is an exception to the idempotency part.
+
+## Words of warning
+
+Although revdsetup tries to detect most user mistakes and bail out, some of them are only warnings, and a few cannot be feasibly detected.
+
+Due to their nature, REVD volumes have their header at the end rather than at the start. This means if their partition is grown towards the right (for example, by running `growpart` on the drive) they become invalid, as the header cannot be found. There's a header backup (the sentinel block) at the start of the volume to recover from these mistakes, but the `recover` command isn't yet implemented.
+
+Attention is drawn to partition table updates: for convenience, some revdsetup operations will also update the partition table of the device's enclosing drive as needed. This can be disabled using `--no-part-table`, in which case partition table updates will have to be done manually by the user. **Care must be taken to prevent multiple tasks from concurrently updating the partition table**, because there's no established convention for doing so in a race-free way and races might result in loss of data. revdsetup calls `flock(2)` on the drive's block device while doing partition table updates, so running multiple instances of revdsetup concurrently is fine. But any programs not following this convention must be prevented from being executed concurrently with revdsetup's updates; this applies especially if revdsetup is invoked in an automated fashion. By default, revdsetup will warn if it detects things like fdisk open while it does a partition table update.

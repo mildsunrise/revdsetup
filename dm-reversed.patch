@@ -1,0 +1,292 @@
+commit 1cdbe9abff553ac480730304e20a57806aadf1fc
+Author: Alba Mendez <me@alba.sh>
+Date:   Sun Nov 22 20:52:30 2026 +0100
+
+    dm-reversed target
+
+diff --git a/drivers/md/Kconfig b/drivers/md/Kconfig
+index df27c7d066d2..8ad3987a00b6 100644
+--- a/drivers/md/Kconfig
++++ b/drivers/md/Kconfig
+@@ -701,6 +701,14 @@ config DM_AUDIT
+ 	  Enables audit logging of several security relevant events in the
+ 	  particular device-mapper targets, especially the integrity target.
+ 
++config DM_REVERSED
++	tristate "Reversed target"
++	depends on BLK_DEV_DM
++	help
++	  This device-mapper target exposes a range of equally-sized chunks
++	  of an underlying device in reversed order. Chunk size is selected at
++	  target creation time.
++
+ source "drivers/md/dm-vdo/Kconfig"
+ 
+ source "drivers/md/dm-pcache/Kconfig"
+diff --git a/drivers/md/Makefile b/drivers/md/Makefile
+index 517d1f7d8288..45380010e7d8 100644
+--- a/drivers/md/Makefile
++++ b/drivers/md/Makefile
+@@ -84,6 +84,7 @@ obj-$(CONFIG_DM_LOG_WRITES)	+= dm-log-writes.o
+ obj-$(CONFIG_DM_INTEGRITY)	+= dm-integrity.o
+ obj-$(CONFIG_DM_ZONED)		+= dm-zoned.o
+ obj-$(CONFIG_DM_WRITECACHE)	+= dm-writecache.o
++obj-$(CONFIG_DM_REVERSED)	+= dm-reversed.o
+ obj-$(CONFIG_SECURITY_LOADPIN_VERITY)	+= dm-verity-loadpin.o
+ 
+ ifeq ($(CONFIG_DM_INIT),y)
+diff --git a/drivers/md/dm-reversed.c b/drivers/md/dm-reversed.c
+new file mode 100644
+index 000000000000..0f1408f27906
+--- /dev/null
++++ b/drivers/md/dm-reversed.c
+@@ -0,0 +1,249 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "dm.h"
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/blkdev.h>
++#include <linux/bio.h>
++#include <linux/device-mapper.h>
++#include <linux/log2.h>
++
++#define DM_MSG_PREFIX "reversed"
++
++/*
++ * dm-reversed: maps a range of chunks in reversed order.
++ */
++struct reversed_c {
++	struct dm_dev *dev;
++	sector_t offset;
++
++	uint32_t chunk_size;
++	int chunk_size_shift;
++
++	sector_t n_chunks;
++};
++
++/*
++ * Construct a reversed mapping: <chunk_size> <destination> <offset>
++ */
++static int reversed_ctr(struct dm_target *ti, unsigned int argc, char **argv)
++{
++	struct reversed_c *rc;
++	long long tmp;
++	char dummy;
++	int ret;
++
++	if (!(argc >= 2 && argc <= 3)) {
++		ti->error = "Invalid argument count";
++		return -EINVAL;
++	}
++
++	rc = kmalloc_obj(*rc);
++	if (rc == NULL) {
++		ti->error = "Cannot allocate reversed context";
++		return -ENOMEM;
++	}
++
++	ret = -EINVAL;
++	if (kstrtouint(argv[0], 10, &rc->chunk_size) || !rc->chunk_size) {
++		ti->error = "Invalid chunk size";
++		goto bad_alloc;
++	}
++
++	ret = dm_get_device(ti, argv[1], dm_table_get_mode(ti->table), &rc->dev);
++	if (ret) {
++		ti->error = "Device lookup failed";
++		goto bad_alloc;
++	}
++
++	tmp = -1;
++	ret = -EINVAL;
++	if (argc >= 3 && sscanf(argv[2], "%lld%c", &tmp, &dummy) != 1) {
++		ti->error = "Invalid device offset";
++		goto bad;
++	}
++	rc->offset = tmp;
++	if (rc->offset != tmp) {
++		ti->error = "Invalid device offset";
++		goto bad;
++	}
++
++	rc->n_chunks = ti->len;
++	ret = -EINVAL;
++	if (sector_div(rc->n_chunks, rc->chunk_size)) {
++		ti->error = "Target length not divisible by chunk size";
++		goto bad;
++	}
++
++	ret = dm_set_target_max_io_len(ti, rc->chunk_size);
++	if (ret)
++		goto bad;
++
++	ti->num_flush_bios = 1;
++	ti->num_discard_bios = 3;
++	ti->num_secure_erase_bios = 3;
++	ti->num_write_zeroes_bios = 3;
++	ti->flush_bypasses_map = true;
++
++	if (rc->chunk_size & (rc->chunk_size - 1))
++		rc->chunk_size_shift = -1;
++	else
++		rc->chunk_size_shift = __ffs(rc->chunk_size);
++
++	ti->private = rc;
++	return 0;
++
++bad:
++	dm_put_device(ti, rc->dev);
++bad_alloc:
++	kfree(rc);
++	return ret;
++}
++
++static void reversed_dtr(struct dm_target *ti)
++{
++	struct reversed_c *lc = ti->private;
++
++	dm_put_device(ti, lc->dev);
++	kfree(lc);
++}
++
++static sector_t reversed_div_by_chunk(struct reversed_c *rc, sector_t offset, sector_t *chunk_idx)
++{
++	sector_t chunk_offset;
++	if (rc->chunk_size_shift < 0) {
++		*chunk_idx = offset;
++		chunk_offset = sector_div(*chunk_idx, rc->chunk_size);
++	} else {
++		*chunk_idx = offset >> rc->chunk_size_shift;
++		chunk_offset = offset & (rc->chunk_size - 1);
++	}
++	return chunk_offset;
++}
++
++static sector_t reversed_map_range(struct reversed_c *rc, struct bio *bio, sector_t *chunk, sector_t *chunk_offset)
++{
++	unsigned int target_bio_nr = dm_bio_get_target_bio_nr(bio);
++	sector_t size_chunks, size_chunk_offset;
++	sector_t size = bvec_iter_sectors(bio->bi_iter);
++
++	if (*chunk_offset == 0) {
++		if (target_bio_nr == 0)
++			return 0;
++	} else if (size <= rc->chunk_size - *chunk_offset) {
++		if (target_bio_nr == 0)
++			return size;
++		return 0;
++	} else {
++		if (target_bio_nr == 0)
++			return rc->chunk_size - *chunk_offset;
++		size -= rc->chunk_size - *chunk_offset;
++		*chunk += 1;
++		*chunk_offset = 0;
++	}
++
++	size_chunk_offset = reversed_div_by_chunk(rc, size, &size_chunks);
++	if (target_bio_nr == 1)
++		return size - size_chunk_offset;
++
++	*chunk += size_chunks;
++	return size_chunk_offset;
++}
++
++static int reversed_map(struct dm_target *ti, struct bio *bio)
++{
++	struct reversed_c *rc = ti->private;
++	sector_t offset, chunk, chunk_offset, mapped_size;
++
++	bio_set_dev(bio, rc->dev->bdev);
++
++	if (bio->bi_opf & REQ_PREFLUSH)
++		return DM_MAPIO_REMAPPED;
++
++	offset = dm_target_offset(ti, bio->bi_iter.bi_sector);
++	chunk_offset = reversed_div_by_chunk(rc, offset, &chunk);
++
++	if (unlikely(bio_op(bio) == REQ_OP_DISCARD) ||
++	    unlikely(bio_op(bio) == REQ_OP_SECURE_ERASE) ||
++	    unlikely(bio_op(bio) == REQ_OP_WRITE_ZEROES)) {
++		mapped_size = reversed_map_range(rc, bio, &chunk, &chunk_offset);
++		if (!mapped_size) {
++			bio_endio(bio);
++			return DM_MAPIO_SUBMITTED;
++		}
++		bio->bi_iter.bi_size = to_bytes(mapped_size);
++	}
++
++	chunk = (rc->n_chunks - 1) - chunk;
++	if (rc->chunk_size_shift < 0)
++		chunk *= rc->chunk_size;
++	else
++		chunk <<= rc->chunk_size_shift;
++
++	bio->bi_iter.bi_sector = rc->offset + chunk + chunk_offset;
++	return DM_MAPIO_REMAPPED;
++}
++
++static void reversed_status(struct dm_target *ti, status_type_t type,
++			  unsigned int status_flags, char *result, unsigned int maxlen)
++{
++	struct reversed_c *rc = ti->private;
++	size_t sz = 0;
++
++	switch (type) {
++	case STATUSTYPE_INFO:
++		result[0] = '\0';
++		break;
++
++	case STATUSTYPE_TABLE:
++		DMEMIT("%u %s %lld", rc->chunk_size, rc->dev->name, (long long)rc->offset);
++		break;
++
++	case STATUSTYPE_IMA:
++		DMEMIT_TARGET_NAME_VERSION(ti->type);
++		DMEMIT(",chunk_size=%u,device_name=%s,offset=%lld;", rc->chunk_size,
++			   rc->dev->name, (long long)rc->offset);
++		break;
++	}
++}
++
++static void reversed_io_hints(struct dm_target *ti,
++				struct queue_limits *limits)
++{
++	struct reversed_c *rc = ti->private;
++	unsigned int max_hw_discard_sectors = limits->max_hw_discard_sectors;
++
++	limits->chunk_sectors = rc->chunk_size;
++
++	if (max_hw_discard_sectors >= rc->chunk_size) {
++		max_hw_discard_sectors =
++			rounddown(max_hw_discard_sectors, rc->chunk_size);
++		limits->max_hw_discard_sectors = max_hw_discard_sectors;
++	}
++}
++
++static int reversed_iterate_devices(struct dm_target *ti,
++				  iterate_devices_callout_fn fn, void *data)
++{
++	struct reversed_c *rc = ti->private;
++
++	return fn(ti, rc->dev, rc->offset, ti->len, data);
++}
++
++static struct target_type reversed_target = {
++	.name   = "reversed",
++	.version = {1, 0, 0},
++	.features = DM_TARGET_PASSES_INTEGRITY | DM_TARGET_NOWAIT |
++			DM_TARGET_ATOMIC_WRITES | DM_TARGET_PASSES_CRYPTO,
++	.module = THIS_MODULE,
++	.ctr    = reversed_ctr,
++	.dtr    = reversed_dtr,
++	.map    = reversed_map,
++	.status = reversed_status,
++	.io_hints = reversed_io_hints,
++	.iterate_devices = reversed_iterate_devices,
++};
++module_dm(reversed);
++
++MODULE_AUTHOR("Alba Mendez <me@alba.sh>");
++MODULE_DESCRIPTION(DM_NAME " target that reverses the underlying range by chunks");
++MODULE_LICENSE("GPL");
