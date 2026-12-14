@@ -1,15 +1,32 @@
 import argparse
 from uuid import UUID
+import re
+import textwrap
 
 gpt_type = UUID('e8cc3cbd-4838-448b-8789-9a14fd64c6ed')
 tmp_gpt_type = UUID('e25f45d9-4f00-4154-a822-ae6a0eafd07f')
 tmp_gpt_label = 'revdsetup temporary reserved'
 VERSION = '1.0.0'
 
+# yes, i know i'm relying on a non-public API.
+class WsPreservingHelpFormatter(argparse.HelpFormatter):
+	def _split_lines(self, text, width):
+		return self._fill_text(text, width, '').replace('\n\n', '\n').split('\n')
+	def _fill_text(self, text, width, indent):
+		def wrap_paragraph(text):
+			prefix = re.match(r'\s*(?:-\s+)?', text).group(0)
+			return textwrap.fill(text[len(prefix):], width,
+				initial_indent=indent + prefix,
+				subsequent_indent=indent + ' ' * len(prefix))
+		return '\n'.join(map(wrap_paragraph, text.split('\n')))
+
+parser_kwargs = dict(formatter_class=WsPreservingHelpFormatter)
+
 parser = argparse.ArgumentParser(
     prog="revdsetup",
     description="Utility to manipulate REVD partitions and map them into the kernel",
     epilog="Throughout the CLI, 'sector' is always 512 bytes.",
+    **parser_kwargs,
     allow_abbrev=False)
 
 parser.add_argument('--force-open', action='store_true',
@@ -53,7 +70,7 @@ subparsers = parser.add_subparsers(required=True, dest='command', metavar='subco
 
 # FORMAT
 
-format_cmd = subparsers.add_parser('format',
+format_cmd = subparsers.add_parser('format', **parser_kwargs,
     help="Format a new REVD volume, optionally preserving existing data",
     description=
         "Format a device into a new REVD volume by appending a header.\n\n"
@@ -150,7 +167,7 @@ format_layout_opts.add_argument('--expected-size', metavar='N', type=int,
 
 # RESIZE
 
-resize_cmd = subparsers.add_parser('resize',
+resize_cmd = subparsers.add_parser('resize', **parser_kwargs,
     help="Resize a REVD volume, updating any active kernel mappings")
 
 # TODO
@@ -159,7 +176,7 @@ resize_cmd = subparsers.add_parser('resize',
 
 # OPEN
 
-open_cmd = subparsers.add_parser('open',
+open_cmd = subparsers.add_parser('open', **parser_kwargs,
     help="Install kernel mappings for a REVD volume, exposing its contents as a DM device",
     description=
         "Install kernel mappings for a REVD volume, exposing its contents as a new "
@@ -174,7 +191,7 @@ open_cmd_dm_opts.add_argument('-r', '--readonly', action='store_true', help="Cre
 
 # DUMP
 
-dump_cmd = subparsers.add_parser('info',
+dump_cmd = subparsers.add_parser('info', **parser_kwargs,
     help="Dump header info and consistency check status of a REVD volume")
 
 dump_cmd.add_argument('device', help="REVD device path")
