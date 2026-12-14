@@ -339,8 +339,7 @@ def write_header():
 	try:
 		container.write_sectors(hd_pos, header.encode_header_sector(hd))
 		if hd.use_sentinel:
-			ret = os.pwrite(container.fd, header.encode_sentinel_sector(header_offset, hd), 0)
-			assert ret == 512
+			container.write_sectors(0, header.encode_sentinel_sector(hd_pos, hd))
 	except OSError as exc:
 		raise RevdsetupError(f'Failed to write header block(s): {exc}') from exc
 
@@ -464,6 +463,57 @@ def command_format():
 
 	# TODO: if a partition table update remains, fsync container device(s), then write partition table + close all partition devices + refresh them
 
+def command_open():
+	if not container.isbdev:
+		raise RevdsetupError("The `open` command doesn't work on regular files (yet), please set it up as a loop device and pass that device instead") # FIXME
+
+	dm_name: str = args.name
+
+	targets= [
+		(True, hd.linear_region_start, hd.linear_region_start),
+		(False, min(hd.linear_region_end, hd.mapped_size), hd.linear_region_end),
+		(True, hd.mapped_size, hd.mapped_size),
+	]
+
+	dm_targets: list[tuple[int, int, str, list[str]]] = []
+	dev_spec = fmt_rdev(container.stats.st_rdev)
+	offset = 0
+	for reverse, end_point, src_offset in targets:
+		end_point *= hd.chunk_size; src_offset *= hd.chunk_size
+		size = end_point - offset
+		assert size >= 0
+		if not size: continue
+		src_offset = payload_end - src_offset
+
+		if reverse:
+			target_name, target_args = 'reversed', [hd.chunk_size]
+		else:
+			target_name, target_args = 'linear', []
+		target_args += [dev_spec, src_offset]
+		dm_targets.append(( offset, size, target_name, list(map(str, target_args)) ))
+
+		offset += size
+
+	dm_uuid = f'reversed-{hd.uuid}'
+	if hd.label:
+		# FIXME: better sanitization?
+		dm_label = ''.join(x for x in hd.label if x.isascii() and x.isprintable())
+		dm_uuid += f'-{dm_label}'
+
+	dmsetup_table = ''.join(' '.join(map(str, [*p, *a])) + '\n' for *p, a in dm_targets)
+	dmsetup_args = ['--uuid', dm_uuid]
+	if args.readonly: dmsetup_args += ['--readonly']
+
+	# we need to close our O_EXCL handle, or DM will be unable to open one.
+	# this is a bit hacky, but... we dup2() the non-O_EXCL FD into the (possibly)
+	# O_EXCL one (closing it) so that __release__() still has an FD to close
+	os.dup2(container.fd, container_exclfd, inheritable=False)
+
+	try:
+		run(['dmsetup', 'create', *dmsetup_args, '--', dm_name], check=True, input=dmsetup_table)
+	except (CalledProcessError, OSError) as exc:
+		raise RevdsetupError(f"Failed to create DM device ({exc}).") from exc
+
 try:
 	if args.command == 'open':
 		check_dm_env()
@@ -471,7 +521,7 @@ try:
 	# despite 'open' not needing to write to the device, we open it in read-write mode
 	# to get exclusive locking, as we *will* modify kernel state and the lock protects both.
 	container = BlockDev(args.device, args.command == 'info', 'container')
-	container.reserve().__enter__()
+	container_exclfd = container.reserve().__enter__()
 
 	if args.command == 'format':
 		command_format()
@@ -535,11 +585,10 @@ try:
 	if args.command == 'info':
 		exit()
 
-	# if args.command in {'format'} and not :
-	# 	try:
-
-	# 	except RevdsetupError as exc:
-	# 		raise RevdsetupError(f'This subcommand requires ') from exc
+	if args.command == 'open':
+		command_open()
+	else:
+		raise AssertionError(args.command)
 
 except RevdsetupError as exc:
 	print("error:", exc.message, file=sys.stderr)

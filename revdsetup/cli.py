@@ -16,7 +16,7 @@ parser.add_argument('--force-open', action='store_true',
     help="(Dangerous!) Operate on devices even if they're known to be in use by something else, "
          "and skip acquiring locks in those cases.\n")
 
-parser.add_argument("--no-part-table", action='store_true',
+parser.add_argument('-N', "--no-part-table", action='store_true',
     help="When this option is used, revdsetup will never manipulate or even look at "
          "the partition table of the drive that the REVD volume belongs to. Instead:\n"
          " - if a command requires a partition table update as a prerequisite, the "
@@ -170,10 +170,7 @@ open_cmd.add_argument('device', help="REVD device path")
 open_cmd.add_argument('name', help="Name of the created DM device")
 
 open_cmd_dm_opts = open_cmd.add_argument_group('DM device options')
-open_cmd_dm_opts.add_argument('--ro', action='store_true', help="Create a read-only DM device")
-open_cmd_dm_opts.add_argument('--uid', help="Owner UID of the DM device")
-open_cmd_dm_opts.add_argument('--gid', help="Owner GID of the DM device")
-open_cmd_dm_opts.add_argument('--mode', type=ascii, help="Mode set on the DM device")
+open_cmd_dm_opts.add_argument('-r', '--readonly', action='store_true', help="Create a read-only DM device")
 
 # DUMP
 
