@@ -86,7 +86,7 @@ class HeaderPayload:
     inner_type: UUID | None
     label: str
 
-    padding_blocks: int
+    padding_sectors: int
     ''' amount of unused padding 512-byte sectors between the end of the
         content storage and the header sector (not including it). generally
         this will be as low as possible, often non-zero because the drive's
@@ -103,6 +103,15 @@ class HeaderPayload:
         data to be moved is in progress. '''
     linear_region_start: int
     linear_region_size: int
+
+    @property
+    def linear_region_end(self):
+        return self.linear_region_start + self.linear_region_size
+
+    @property
+    def used_chunks(self):
+        self.validate()
+        return max(self.mapped_size, self.linear_region_end)
 
     def normalize(self):
         if self.mapped_size <= self.linear_region_start:
@@ -127,11 +136,11 @@ class HeaderPayload:
         label = self.label.encode()
         label += b'\0' * (64 - len(label))
         inner_type = self.inner_type.bytes if self.inner_type else (b'\0' * 16)
-        return pack(HEADER_FMT, flags, self.chunk_size, self.uuid.bytes, inner_type, label, self.padding_blocks, self.mapped_size, self.linear_region_start, self.linear_region_size)
+        return pack(HEADER_FMT, flags, self.chunk_size, self.uuid.bytes, inner_type, label, self.padding_sectors, self.mapped_size, self.linear_region_start, self.linear_region_size)
 
     @classmethod
     def decode(cls, data: bytes):
-        flags, chunk_size, uuid, inner_type, label, padding_blocks, mapped_size, linear_region_start, linear_region_size = unpack(HEADER_FMT, data)
+        flags, chunk_size, uuid, inner_type, label, padding_sectors, mapped_size, linear_region_start, linear_region_size = unpack(HEADER_FMT, data)
 
         assert (unknown_flags := flags & HeaderFlags.MASK), f'unknown flags: {unknown_flags:#x}'
 
@@ -147,7 +156,7 @@ class HeaderPayload:
 
         use_sentinel = bool(flags & HeaderFlags.HAVE_SENTINEL)
 
-        self = cls(chunk_size, uuid, inner_type, label, padding_blocks, use_sentinel, mapped_size, linear_region_start, linear_region_size)
+        self = cls(chunk_size, uuid, inner_type, label, padding_sectors, use_sentinel, mapped_size, linear_region_start, linear_region_size)
         self.validate()
         return self
 

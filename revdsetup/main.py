@@ -35,10 +35,10 @@ def safe_fullmatch(pattern: str, string: str):
 		return m
 	raise AssertionError(f"{string!r} does not match /{pattern}/")
 
-def parse_size(x: str, label: str):
+def parse_size(x: str, label: str, default_unit: int = 1):
 	if not (m := re.fullmatch(r'(\d*)([KMG]?)', x)):
 		raise RevdsetupError(f'Invalid {label} {x!r}')
-	return int(m.group(1)) * { '': 1, 'K': 2, 'M': 2*1024, 'G': 2*1024**2 }[m.group(2)]
+	return int(m.group(1)) * { '': default_unit, 'K': 2, 'M': 2*1024, 'G': 2*1024**2 }[m.group(2)]
 
 def format_size_human(sectors: int):
 	size = sectors/2
@@ -56,6 +56,13 @@ def format_size_human(sectors: int):
 
 def format_size(sectors: int):
 	return f'{sectors} sectors ({format_size_human(sectors)})'
+
+def lose_data_prompt(statement: str):
+	if args.yes_lose_data: return
+	answer = input(f"{statement}. Type 'yes' to confirm: ")
+	if answer == 'yes': return
+	print('Operation aborted.', file=sys.stderr)
+	exit(2)
 
 # I/O UTILITIES
 
@@ -126,13 +133,13 @@ def lsof(criteria: Callable[[str], bool | None], procfs_root: str = '/proc'):
 			if pid == self_pid: continue
 			try:
 				pidfds = os.open(dname + '/fd', flags | os.O_DIRECTORY, dir_fd=procfs)
-			except PermissionError | FileNotFoundError:
+			except (PermissionError, FileNotFoundError):
 				continue
 			for fname in os.listdir(pidfds):
 				_fd_val = int(fname)
 				try:
 					fd_target = os.readlink(fname, dir_fd=pidfds)
-				except PermissionError | FileNotFoundError:
+				except (PermissionError, FileNotFoundError):
 					continue
 				if fd_target[0] != '/': continue
 				value = checked_files.get(fd_target)
@@ -182,7 +189,7 @@ class BlockDev:
 			else:
 				pbsz = os.statvfs(self.fd).f_bsize
 			assert pbsz % 512 == 0
-			self.block_size = pbsz // 512
+			self.block_size: int = pbsz // 512
 		except (CalledProcessError, OSError) as exc:
 			raise RevdsetupError(f"Failed to retrieve size and block size of {self.path!r}: {exc}") from exc
 
@@ -296,6 +303,13 @@ class BlockDev:
 		self.drive_loaded = True
 		return self.drive
 
+	def write_sectors(self, sector: int, data: bytes):
+		assert not self.read_only
+		assert sector >= 0
+		assert len(data) % 512 == 0, f'invalid length: {len(data)}'
+		ret = os.pwrite(self.fd, data, sector * 512)
+		assert ret == len(data)
+
 	@contextmanager
 	def edit_partition_table(self):
 		try:
@@ -321,11 +335,9 @@ def read_header():
 	except ValueError as exc:
 		raise RevdsetupError(f'Failed to parse header block: {exc.args[0]}') from exc
 
-def write_header(hd: header.HeaderPayload):
-	header_offset = container.size - 1
+def write_header():
 	try:
-		ret = os.pwrite(container.fd, header.encode_header_sector(hd), header_offset * 512)
-		assert ret == 512
+		container.write_sectors(hd_pos, header.encode_header_sector(hd))
 		if hd.use_sentinel:
 			ret = os.pwrite(container.fd, header.encode_sentinel_sector(header_offset, hd), 0)
 			assert ret == 512
@@ -387,9 +399,8 @@ def command_format():
 			    "Pass --allow-nesting to override this check."
 			)
 
-	if not migrate and not args.yes_lose_data:
-		while input('The passed device will be formatted as a REVD volume WITHOUT preserving existing data. Confirm? ').lower() not in {'y', 'yes'}:
-			pass
+	if not migrate:
+		lose_data_prompt(f"{container.path} will be formatted as a REVD volume. ALL DATA ON IT WILL BE LOST.")
 
 	used_start_sectors = int(use_sentinel)
 	used_end_sectors = 1
@@ -438,15 +449,18 @@ def command_format():
 	storage_chunks = storage_sectors // chunk_size
 	linear_chunks = (linear_sectors // chunk_size) if migrate else 0
 
-	write_header(header.HeaderPayload(
-		padding_blocks=padding_end - used_end_sectors,
+	global hd, hd_pos
+	hd_pos = container.size - 1
+	hd = header.HeaderPayload(
+		padding_sectors=padding_end - used_end_sectors,
 		use_sentinel=use_sentinel,
 		chunk_size=chunk_size,
 		mapped_size=storage_chunks,
 		linear_region_start=0,
 		linear_region_size=linear_chunks,
 		uuid=uuid, inner_type=inner_type, label=label or '',
-	))
+	)
+	write_header()
 
 	# TODO: if a partition table update remains, fsync container device(s), then write partition table + close all partition devices + refresh them
 
@@ -466,9 +480,8 @@ try:
 	hd = read_header()
 	hd_pos = container.size - 1
 
-	used_chunks = max(hd.mapped_size, hd.linear_region_start + hd.linear_region_size)
-	payload_end = hd_pos - hd.padding_blocks
-	payload_start = payload_end - used_chunks * hd.chunk_size
+	payload_end = hd_pos - hd.padding_sectors
+	payload_start = payload_end - hd.used_chunks * hd.chunk_size
 	volume_max_start = payload_start - int(hd.use_sentinel)
 	def format_chunks(chunks: int):
 		return f'{chunks} chunks ({format_size_human(chunks*hd.chunk_size)})'
@@ -478,7 +491,7 @@ try:
 		fields: list[tuple[str, object] | None] = [
 			('Chunk size:', format_size(hd.chunk_size)),
 			('Use sentinel:', { False: 'no', True: 'yes' }[hd.use_sentinel]),
-			('Padding blocks:', format_size(hd.padding_blocks)),
+			('Padding sectors:', format_size(hd.padding_sectors)),
 			None, # separator
 			('UUID:', hd.uuid),
 			('Label:', repr(hd.label)),
@@ -512,9 +525,9 @@ try:
 			"`revdsetup resize` will by default do both of these things for you, but it's possible it got interrupted. Run again to fix. "
 			"(It's safe to use the REVD volume in the meantime.)"
 		)
-	if hd.mapped_size < used_chunks:
+	if hd.mapped_size < hd.used_chunks:
 		warning(
-			f"Content storage is {format_chunks(used_chunks)} on drive, but only its first {format_chunks(hd.mapped_size)} are accessible/valid. "
+			f"Content storage is {format_chunks(hd.used_chunks)} on drive, but only its first {format_chunks(hd.mapped_size)} are accessible/valid. "
 			"This means the REVD volume is in the middle of a shrink operation that requires moving some data; use `revdsetup resize` to resume or cancel it. "
 			"(It's safe to use the REVD volume in the meantime.)"
 		)
