@@ -19,7 +19,15 @@ The actual details are a bit more complicated. Many storage controllers have rea
 
 **Basic usage.** revdsetup works similarly to cryptsetup: you format a new REVD volume with `revdsetup format`, then open it with `revdsetup open`. This makes a new virtual device appear, where you place your stuff (maybe you'd directly format and mount a FS here, or it could be a LUKS or LVM volume). The benefit is `revdsetup resize`, which instantly changes the size of this virtual device *moving the REVD volume's start point* by the same amount. By default it also updates the partition bounds to reflect the changes.
 
-**Migration.** You can migrate an existing setup to revdsetup with no upfront work. Passing the `--migrate` flag to `revdsetup format` makes it so that once formatting is done, the device created by `revdsetup open` has the same contents as the partition passed to `revdsetup format` previously did (the partition is grown a tiny bit to make space for metadata, so it should have some free space around it). `revdsetup resize` will still be instant until you shrink past the size the partition had at format time. For example, if `format --migrate` was called on a 100GB partition, a resize to 110GB is instant. Following up with a shrink to 100GB is also instant. But a further shrink to 90GB will move 10GB of data to the start of the REVD volume.
+**Migration.** You can migrate an existing setup to revdsetup with no upfront work. Passing the `--migrate` flag to `revdsetup format` makes it so that once formatting is done, the device created by `revdsetup open` has the same contents as the partition passed to `revdsetup format` previously did (the partition is grown a tiny bit to make space for metadata, so it should have some free space around it). `revdsetup resize` will still be instant until you shrink past the size the partition had at format time. For example, if `format --migrate` was called on a 100GB partition, a resize to 110GB is instant. Following up with a shrink to 100GB is also instant. But a further shrink to 90GB will move 10GB of data to the start of the REVD volume. Resizes can be safely interrupted and resumed at any time, and don't prevent a REVD volume from opening.
+
+**Size terminology.** Throughout the CLI and documentation, a few terms are used to describe size:
+
+ - **Sector**: Always 512 bytes. Minimal addressible unit in a block device.
+ - **Block**: An aligned group of sectors, whose size is reported by the storage controller (the passed device's "physical block size"). revdsetup assumes that partitions can be resized in steps of this size.
+ - **Chunk**: Group of sectors whose size is selected at format time and can't be changed later. The contents of the REVD volume can only be sized in steps of this size. See the background section.
+
+**Moving to another drive.** It's not a good idea to copy the blocks that make up a REVD volume to another drive; the drives could have different block sizes, you may be copying useless blocks if the volume is in the middle of a resize, etc. Instead, format a new REVD volume at the target disk, open both REVD volumes, and copy the contents over.
 
 ## Install / status
 

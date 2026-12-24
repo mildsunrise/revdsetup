@@ -114,7 +114,7 @@ class HeaderPayload:
         return max(self.mapped_size, self.linear_region_end)
 
     def normalize(self):
-        if self.mapped_size <= self.linear_region_start:
+        if self.mapped_size <= self.linear_region_start or self.linear_region_size == 1:
             self.linear_region_size = 0
         if not self.linear_region_size:
             self.linear_region_start = 0
@@ -126,6 +126,7 @@ class HeaderPayload:
         if self.linear_region_size == 0:
             assert self.linear_region_start == 0
         else:
+            assert self.linear_region_size > 1
             assert self.mapped_size > self.linear_region_start
 
     def encode(self) -> bytes:

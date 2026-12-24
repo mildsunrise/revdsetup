@@ -36,13 +36,12 @@ parser.add_argument('--force-open', action='store_true',
 parser.add_argument('-N', "--no-part-table", action='store_true',
     help="When this option is used, revdsetup will never manipulate or even look at "
          "the partition table of the drive that the REVD volume belongs to. Instead:\n"
-         " - if a command requires a partition table update as a prerequisite, the "
+         " - if a command requires the partition to be grown as a prerequisite, the "
             "action needed is indicated and the command fails without performing any changes.\n"
-         " - if a command would perform a partition table update after doing its work, the "
-            "action needed is indicated after the work has been performed, and the command "
-            "still exits successfully.\n"
+         " - if a command would perform shrink the partition after doing its main work, the "
+            "action needed is indicated and the command still exits successfully.\n"
          "Both of these may apply for a given command. You can also consult the command-specific "
-         "documentation for what these requirements are.\n"
+         "documentation for what these updates are.\n"
          "\n"
          "This option is needed in special setups where a REVD volume isn't directly on "
          "a drive partition (though this should be avoided whenever possible) or "
@@ -168,9 +167,95 @@ format_layout_opts.add_argument('--expected-size', metavar='N', type=int,
 # RESIZE
 
 resize_cmd = subparsers.add_parser('resize', **parser_kwargs,
-    help="Resize a REVD volume, updating any active kernel mappings")
+    help="Resize a REVD volume, updating any active kernel mappings",
+    description=
+        "Resize a REVD volume, updating its enclosing partition bounds to match.\n\n"
+        "This command sets the size of the REVD volume's contents (i.e. of the virtual device created by "
+        "the `open` command) to the passed argument. If the size is lower than current (shrink) some data "
+        "at the end is lost; if the size is greater than current (grow) unknown data appears at the end. "
+        "The size can only change in steps of the REVD volume's chunk size (see the --chunk-size option to "
+        "`format`) and will by default be rounded up to prevent unintended data loss.\n\n"
+        "Setting contents size is always instant, and usually causes the REVD volume's size to change by "
+        "the same amount (keeping it in sync with the contents size + a small amount for padding and metadata). "
+        "However, when --migrate was used at format time, it is possible that some data needs to be moved "
+        "before the REVD volume's size can be brought down accordingly. It is safe to interrupt the resize "
+        "operation; this will simply cause a warning next time the REVD volume is used, stating that "
+        "volume size is out of sync with contents size and directing you to resume the resize operation. "
+        "It is nevertheless safe to open the volume in the meantime.\n\n"
+        "By default, revdsetup will update the partition's start point to match the (new) start of the REVD "
+        "volume. However, if --no-part-table is used: (1) a grow operation will fail if the partition doesn't "
+        "have enough space to host the resized volume, and (2) after resizing, a message will be "
+        "printed indicating that the partition should now be shrunk to a certain size. Under (2), another such "
+        "message is printed once any required data move has completed and the REVD volume has shrunk further.")
 
-# TODO
+resize_cmd.add_argument('device', help="device path")
+
+target_size_arg = resize_cmd \
+    .add_argument_group(title='New size specification') \
+    .add_mutually_exclusive_group(required=True)
+
+target_size_arg.add_argument('--size', metavar='N',
+    help="New size of the REVD volume's contents (or under --volume-size, of the whole volume). "
+         "Specified as a number of 512-byte sectors, or with a 'K', 'M' or 'G' suffix for KiB, MiB "
+         "and GiB respectively.")
+
+target_size_arg.add_argument('--target', action='store_true',
+    help="Alias for specifying the current size. This might seem pointless but it completes or undoes any "
+         "previously interrupted resize operation, synchronizing the volume and content sizes (and unless "
+         "--no-part-data is passed, shrinking the partition to the size of the REVD volume). "
+         "It is otherwise a no-op.\n"
+         " - Without --volume-size: The contents size does not change. Any previously interrupted shrink "
+            "is resumed (moving data if required, shrinking partition bounds) ensuring "
+            "the REVD volume size is brought down to contents size (plus padding/metadata).\n"
+         " - With --volume-size: The contents are grown to fill the current size of the REVD volume. If "
+            "there was an interrupted shrink that required data to be moved before it could complete, "
+            "this cancels any remaining work. *The data is not (necessarily) recovered*; as with any grow, "
+            "no promises are made for what new data appears at the end. If the partition is larger than "
+            "it needs to be, it is shrunk.")
+
+target_size_arg.add_argument('--grow', action='store_true',
+    help="Alias for specifying the size of the passed device. Grows the REVD volume to use the entire "
+         "partition. Useful when manually resizing the partition or to complete an interrupted grow. "
+         "Implies --volume-size.")
+
+target_size_arg.add_argument('--grow-part', action='store_true',
+    help="Alias for specifying the size of the passed partition, plus any unpartitioned space "
+         "preceding it. Incompatible with --no-part-table. Implies --volume-size.")
+
+resize_cmd.add_argument('--no-round', action='store_true',
+    help="Fail rather than round up if the new contents size isn't a multiple of the chunk size. "
+         "Incompatible with --volume-size.")
+
+resize_cmd.add_argument('--volume-size', action='store_true', default='128M',
+    help="The passed size specifies target size for the whole REVD volume rather than its contents.\n"
+		 "Warning: In this case the size is rounded *down* rather than up, making the volume use as much "
+         "space as possible while fitting in the passed size. (default: 128M)")
+
+resize_cmd.add_argument('--no-move', action='store_true',
+    help="Skip any moving of data that would be required to fully bring the size of the REVD volume "
+         "down to that of its contents (plus metadata / padding). This has an equivalent effect to "
+         "interrupting the resize as soon as it starts moving data.")
+
+resize_cmd.add_argument('--dry-run', action='store_true',
+    help="Print the actions that would be performed on the REVD volume and/or partition without "
+         "actually carrying them out.")
+
+move_opts = resize_cmd.add_argument_group(
+	title='Move options',
+    description=
+        "These options customize the data moving process, "
+        "so they have no effect with --no-move or --dry-run.")
+
+move_opts.add_argument('--move-chunk-size', metavar='N', default='128M',
+    help="Data will be moved in chunks of this size. "
+         "Does not need to be a multiple of the volume's chunk size. "
+         "cryptsetup will use two buffers of this size. "
+         "Specified as a number of 512-byte sectors, or with a 'K', 'M' or 'G' suffix for KiB, MiB "
+         "and GiB respectively. (default: 128M)")
+
+move_opts.add_argument('--progress', action=argparse.BooleanOptionalAction,
+    help="Whether to print a move progress information bar to stdout. "
+         "(default: only if stdout is TTY)")
 
 # subparsers = parser.add_subparsers(title="Read-only and kernel-only commands")
 

@@ -294,7 +294,7 @@ class BlockDev:
 			whole_drive_rdev = f.read().strip().decode('ascii')
 		assert whole_drive_rdev == fmt_rdev(parse_rdev(whole_drive_rdev))
 		try:
-			self.drive = BlockDev(f'/dev/block/{whole_drive_rdev}', False, 'drive')
+			self.drive = BlockDev(f'/dev/block/{whole_drive_rdev}', self.read_only, 'drive')
 		except RevdsetupError as exc:
 			raise RevdsetupError(f'Failed to open whole drive: {exc.message}') from exc
 		if self.drive.block_size != self.block_size:
@@ -325,21 +325,25 @@ class BlockDev:
 def read_header():
 	if container.size < 1:
 		raise RevdsetupError(f'{container.label} too small!')
+	hd_pos = container.size - 1
 	try:
-		block = os.pread(container.fd, 512, (container.size - 1) * 512)
+		block = os.pread(container.fd, 512, hd_pos * 512)
 	except OSError as exc:
 		raise RevdsetupError(f'Failed to read header block: {exc}') from exc
 	assert len(block) == 512
 	try:
-		return header.decode_header_sector(block)
+		return hd_pos, header.decode_header_sector(block)
 	except ValueError as exc:
 		raise RevdsetupError(f'Failed to parse header block: {exc.args[0]}') from exc
 
 def write_header():
 	try:
-		container.write_sectors(hd_pos, header.encode_header_sector(hd))
 		if hd.use_sentinel:
-			container.write_sectors(0, header.encode_sentinel_sector(hd_pos, hd))
+			for offset in {0, first_used_block() * container.block_size}:
+				container.write_sectors(offset, header.encode_sentinel_sector(hd_pos - offset, hd))
+			os.fsync(container.fd)
+		container.write_sectors(hd_pos, header.encode_header_sector(hd))
+		os.fsync(container.fd)
 	except OSError as exc:
 		raise RevdsetupError(f'Failed to write header block(s): {exc}') from exc
 
@@ -394,12 +398,12 @@ def command_format():
 		assert len(payload_header) == len(header.MAGIC)
 		if payload_header == header.MAGIC:
 			raise RevdsetupError(
-				"Refusing to create a REVD volume containing what appears to be another REVD volume (did you run format --migrate twice?). "
+				"Refusing to create a REVD volume containing what appears to be another REVD volume (did you run `format --migrate` twice?). "
 			    "Pass --allow-nesting to override this check."
 			)
 
 	if not migrate:
-		lose_data_prompt(f"{container.path} will be formatted as a REVD volume. ALL DATA ON IT WILL BE LOST.")
+		lose_data_prompt(f"{container.path} ({format_size_human(container.size)}) will be formatted as a REVD volume. ALL DATA ON IT WILL BE LOST.")
 
 	used_start_sectors = int(use_sentinel)
 	used_end_sectors = 1
@@ -459,9 +463,158 @@ def command_format():
 		linear_region_size=linear_chunks,
 		uuid=uuid, inner_type=inner_type, label=label or '',
 	)
+	hd.normalize() # linear_region_size might be 1
 	write_header()
 
 	# TODO: if a partition table update remains, fsync container device(s), then write partition table + close all partition devices + refresh them
+
+def resolve_new_size():
+	if args.target:
+		if args.volume_size:
+			return volume_end - first_used_block() * container.block_size
+		else:
+			return hd.mapped_size * hd.chunk_size
+	if args.grow:
+		args.volume_size = True
+		return volume_end
+	if args.grow_part:
+		if args.no_part_table:
+			raise RevdsetupError(
+				"--grow-part requires consulting and updating the drive's partition table, which is incompatible with --no-part-table. "
+				"Instead, manually expand the partition by moving its start point as much as possible; then use --grow."
+			)
+		args.volume_size = True
+		raise RevdsetupError('Partition table parsing not implemented yet, for now resize partition yourself and use --grow') # TODO
+	assert args.size != None
+	return parse_size(args.size, 'target size')
+
+def size_to_payload_chunks(size: int):
+	if args.volume_size:
+		if args.no_round:
+			raise RevdsetupError("--no-round is incompatible with --volume-size (size is always rounded down)")
+		new_first_block = ceil_idiv(volume_end - size, container.block_size)
+		payload_growth = (first_used_block() - new_first_block) * container.block_size
+		size = hd.used_chunks + payload_growth // hd.chunk_size
+		if size < 0:
+			raise RevdsetupError("Target size is too small to accomodate the REVD volume.")
+		return size
+	else:
+		if args.no_round and size % hd.chunk_size:
+			raise RevdsetupError(f"New size ({format_size(size)}) is not a multiple of the chunk size ({format_size(hd.chunk_size)}) and --no-round was passed")
+		return ceil_idiv(size, hd.chunk_size)
+
+def command_resize():
+	show_progress = args.progress
+	if show_progress == None:
+		show_progress = os.isatty(1)
+	move_chunk_size = parse_size(args.move_chunk_size, '--move-chunk-size')
+	move_chunk_size = ceil_idiv(max(move_chunk_size, 1), container.block_size) * container.block_size
+
+	size = resolve_new_size()
+	# round / convert volume size to content chunks
+	size = size_to_payload_chunks(size)
+
+	header_flush_pending = False
+	if size != hd.mapped_size:
+		diff = format_chunks(abs(hd.mapped_size - size))
+		if size < hd.mapped_size:
+			statement = f"shrink by {diff}"
+		else:
+			statement = f"grow by {diff}"
+		print(f"Contents size is currently {format_chunks(hd.mapped_size)}. Setting to {format_chunks(size)} ({statement}).")
+		if size < hd.mapped_size and not args.dry_run:
+			lose_data_prompt(f"The last {diff} of data stored in the virtual device WILL BE LOST.")
+		hd.mapped_size = size
+		hd.normalize()
+		header_flush_pending = True
+
+	if first_used_block() < 0:
+		print(f"Growing partition by {format_blocks(-first_used_block())}...")
+		if not args.dry_run:
+			if args.no_part_table:
+				raise RevdsetupError(
+					f"The selected size requires growing the REVD's volume partition by {-first_used_block()} blocks towards the left, "
+					"but --no-part-table was passed, so revdsetup will not edit the partition table for you. "
+					"Enlarge the partition exactly as instructed and invoke this command again. "
+					f"Keep in mind 'block' here is {container.block_size*512} bytes, but your partition table editor might use different units."
+				)
+			raise RevdsetupError("Partition table editing not implemented yet, please pass --no-part-table for now") # TODO
+
+	if header_flush_pending:
+		print("Writing header...", flush=True)
+		if not args.dry_run:
+			write_header()
+		header_flush_pending = False
+
+	def shrink_partition():
+		if not (first_used_block() > 0): return
+		print(f"Shrinking partition by {format_blocks(first_used_block())}...")
+		if args.dry_run: return
+		if args.no_part_table:
+			new_dev_size = container.size - first_used_block() * container.block_size
+			print(
+				f"The passed device now contains {first_used_block()} unused blocks at the start. "
+				f"It should be shrunk by that amount from the left (leaving it at a size of {format_size(new_dev_size)}) "
+				"but --no-part-table was passed, so revdsetup will not edit the partition table for you. "
+				"Manually shrink the partition as instructed. "
+				f"Keep in mind 'block' here is {container.block_size*512} bytes, but your partition table editor might use different units.",
+				flush=True
+			)
+			return
+		raise RevdsetupError("Partition table editing not implemented yet, please pass --no-part-table for now") # TODO
+
+	def do_move():
+		nonlocal header_flush_pending
+		total_sectors = moved_chunks * hd.chunk_size
+		moved_sectors = 0
+		old_linear_region = hd.linear_region_start, hd.linear_region_size
+		n_ops = 0
+		try:
+			while moved_sectors < total_sectors:
+				if show_progress:
+					dots = '.' * (1 + (n_ops % 3))
+					progress_bar = f'Progress {100 * moved_sectors / total_sectors:5.2f}%{dots}'
+					print(f'\r{progress_bar} ', end='', flush=True)
+				to_move = min(move_chunk_size, total_sectors - moved_sectors)
+				# TODO: read both, compare, issue writes
+				moved_sectors += to_move
+				linear_region_start = old_linear_region[0] + moved_sectors // hd.chunk_size
+				if linear_region_start != hd.linear_region_start:
+					hd.linear_region_start = linear_region_start
+					hd.linear_region_size = old_linear_region[1] - 2 * (moved_sectors // hd.chunk_size)
+					hd.normalize()
+					header_flush_pending = True
+				if FLUSH_CONDITIONS_APPLY:
+					flush_header()
+				n_ops += 1
+		except KeyboardInterrupt as exc:
+			flush_header()
+			raise RevdsetupError(
+				"Data move interrupted. Latest progress has been saved; resume by re-executing command. " \
+				"Volume can be opened in the meantime."
+			) from exc
+		flush_header()
+
+	def flush_header():
+		nonlocal header_flush_pending
+		if not header_flush_pending: return
+		os.fsync(container.fd)
+		write_header()
+		header_flush_pending = False
+
+	shrink_partition()
+
+	if (hd.mapped_size < hd.linear_region_end) and not args.no_move:
+		moved_chunks = min(hd.linear_region_end - hd.mapped_size, hd.mapped_size - hd.linear_region_start)
+		print(f"Moving {format_chunks(moved_chunks)}...", flush=True)
+		if not args.dry_run:
+			raise RevdsetupError('The actual move is not implemented yet. Sowwy :(')
+			do_move()
+			assert hd.linear_region_start == 0 and hd.linear_region_size == 0
+		else:
+			hd.linear_region_start = hd.linear_region_size = 0
+
+		shrink_partition()
 
 def command_open():
 	if not container.isbdev:
@@ -483,7 +636,7 @@ def command_open():
 		size = end_point - offset
 		assert size >= 0
 		if not size: continue
-		src_offset = payload_end - src_offset
+		src_offset = payload_end() - src_offset
 
 		if reverse:
 			target_name, target_args = 'reversed', [hd.chunk_size]
@@ -520,25 +673,36 @@ try:
 
 	# despite 'open' not needing to write to the device, we open it in read-write mode
 	# to get exclusive locking, as we *will* modify kernel state and the lock protects both.
-	container = BlockDev(args.device, args.command == 'info', 'container')
+	read_only = \
+		(args.command == 'info') or \
+		(args.command == 'resize' and args.dry_run)
+	container = BlockDev(args.device, read_only, 'container')
 	container_exclfd = container.reserve().__enter__()
 
 	if args.command == 'format':
 		command_format()
 		exit()
 
-	hd = read_header()
-	hd_pos = container.size - 1
+	hd_pos, hd = read_header()
+	volume_end = hd_pos + 1
 
-	payload_end = hd_pos - hd.padding_sectors
-	payload_start = payload_end - hd.used_chunks * hd.chunk_size
-	volume_max_start = payload_start - int(hd.use_sentinel)
+	payload_start = lambda: payload_end() - hd.used_chunks * hd.chunk_size
+	payload_end = lambda: hd_pos - hd.padding_sectors
+	max_volume_start = lambda: payload_end() - int(hd.use_sentinel)
+	first_used_block = lambda: max_volume_start() // container.block_size
 	def format_chunks(chunks: int):
 		return f'{chunks} chunks ({format_size_human(chunks*hd.chunk_size)})'
+	def format_blocks(blocks: int):
+		return f'{blocks} blocks ({format_size_human(blocks * container.block_size)})'
 
 	if args.command == 'info':
-		print(f'REVD volume header @ {hd_pos}:')
+		# careful: consistency checks have intentionally not been run yet at this point;
+		# do not assume that a specific sector/block/chunk address is valid
+		print(f'REVD volume:')
 		fields: list[tuple[str, object] | None] = [
+			('Device block size:', format_size(container.block_size)),
+			('Header position:', f'sector {hd_pos}'),
+			None, # separator
 			('Chunk size:', format_size(hd.chunk_size)),
 			('Use sentinel:', { False: 'no', True: 'yes' }[hd.use_sentinel]),
 			('Padding sectors:', format_size(hd.padding_sectors)),
@@ -550,8 +714,8 @@ try:
 			('Contents size:', format_chunks(hd.mapped_size)),
 			('Linear range:', f'{format_chunks(hd.linear_region_size)} @ chunk {hd.linear_region_start}' if hd.linear_region_size else 'none'),
 			None, # separator
-			('Unused start space:', format_size(max(volume_max_start, 0))),
-			('Content storage:', f'sectors [{payload_start}..{payload_end})'),
+			('First used block:', first_used_block()),
+			('Contents storage:', f'sectors [{payload_start()}..{payload_end()})'),
 		]
 		label_size = max(len(f[0]) for f in fields if f)
 		for f in fields:
@@ -562,23 +726,24 @@ try:
 			print(f'  {label.ljust(label_size)} {value}')
 		print()
 
-	if volume_max_start < 0:
+	if first_used_block() < 0:
 		raise RevdsetupError(
-			f"REVD volume is invalid: its size is {format_size(container.size - volume_max_start)}, but the passed device is {format_size(-volume_max_start)} shorter. "
+			f"REVD volume is invalid: its size is {format_size(container.size - max_volume_start())}, "
+			f"but the passed device is {format_blocks(-first_used_block())} shorter. "
 			"Either you've incorrectly resized its enclosing partition causing some of the data to be lost, or there's a bug in revdsetup."
 		)
 	# don't warn if there's less than a chunk of unused space, because user might want to force
 	# the start point at a specific position while having the REVD volume use all the space it can
-	if volume_max_start >= hd.chunk_size:
+	if first_used_block() * container.block_size >= hd.chunk_size and args.command != 'resize':
 		warning(
-			f"The device's first {format_size(volume_max_start)} are not part of the REVD volume; the enclosing partition can be resized to shed off this unused space, or the REVD volume can be grown to use it. "
+			f"The device's first {format_blocks(first_used_block())} are not part of the REVD volume; the enclosing partition can be resized to shed off this unused space, or the REVD volume can be grown to use it. "
 			"`revdsetup resize` will by default do both of these things for you, but it's possible it got interrupted. Run again to fix. "
 			"(It's safe to use the REVD volume in the meantime.)"
 		)
-	if hd.mapped_size < hd.used_chunks:
+	if hd.mapped_size < hd.used_chunks and args.command != 'resize':
 		warning(
 			f"Content storage is {format_chunks(hd.used_chunks)} on drive, but only its first {format_chunks(hd.mapped_size)} are accessible/valid. "
-			"This means the REVD volume is in the middle of a shrink operation that requires moving some data; use `revdsetup resize` to resume or cancel it. "
+			"This means the REVD volume is in the middle of a shrink operation that requires moving some data; use `revdsetup resize --target` to resume or cancel it. "
 			"(It's safe to use the REVD volume in the meantime.)"
 		)
 
@@ -587,6 +752,8 @@ try:
 
 	if args.command == 'open':
 		command_open()
+	elif args.command == 'resize':
+		command_resize()
 	else:
 		raise AssertionError(args.command)
 
