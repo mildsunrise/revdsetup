@@ -226,10 +226,10 @@ resize_cmd.add_argument('--no-round', action='store_true',
     help="Fail rather than round up if the new contents size isn't a multiple of the chunk size. "
          "Incompatible with --volume-size.")
 
-resize_cmd.add_argument('--volume-size', action='store_true', default='128M',
+resize_cmd.add_argument('--volume-size', action='store_true',
     help="The passed size specifies target size for the whole REVD volume rather than its contents.\n"
 		 "Warning: In this case the size is rounded *down* rather than up, making the volume use as much "
-         "space as possible while fitting in the passed size. (default: 128M)")
+         "space as possible while fitting in the passed size.")
 
 resize_cmd.add_argument('--no-move', action='store_true',
     help="Skip any moving of data that would be required to fully bring the size of the REVD volume "

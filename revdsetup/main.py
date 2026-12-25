@@ -36,7 +36,7 @@ def safe_fullmatch(pattern: str, string: str):
 	raise AssertionError(f"{string!r} does not match /{pattern}/")
 
 def parse_size(x: str, label: str, default_unit: int = 1):
-	if not (m := re.fullmatch(r'(\d*)([KMG]?)', x)):
+	if not (m := re.fullmatch(r'(\d+)([KMG]?)', x)):
 		raise RevdsetupError(f'Invalid {label} {x!r}')
 	return int(m.group(1)) * { '': default_unit, 'K': 2, 'M': 2*1024, 'G': 2*1024**2 }[m.group(2)]
 
@@ -70,7 +70,7 @@ def check_dm_env():
 	global rev_target_version
 
 	if sys.platform != 'linux':
-		raise RevdsetupError("'cryptsetup open' currently only supports Linux")
+		raise RevdsetupError("'revdsetup open' currently only supports Linux")
 
 	# FIXME: warn if kernel is too old
 
@@ -212,7 +212,7 @@ class BlockDev:
 			try:
 				# for read only operations we don't care about O_EXCL; that's mostly used
 				# to detect kernel users, which have no reason to write to the metadata
-				if self.read_only and self.role != 'drive':
+				if not self.read_only and self.role != 'drive':
 					fd, do_close = os.open(f'/dev/fd/{fd}', self.open_flags | os.O_EXCL), True
 			except OSError as exc:
 				if exc.errno == errno.EBUSY:
@@ -358,7 +358,7 @@ def command_format():
 	chunk_size, migrate, padding_start, padding_end, use_sentinel = args.chunk_size, args.migrate, args.padding_start, args.padding_end, not args.no_sentinel
 
 	uuid = args.uuid or uuid4()
-	inner_type, label = args.inner_type, args.label
+	inner_type, label = args.content_type, args.label
 
 	chunk_size = parse_size(chunk_size, 'chunk size')
 	if not chunk_size:
@@ -408,8 +408,8 @@ def command_format():
 	used_start_sectors = int(use_sentinel)
 	used_end_sectors = 1
 
-	enlarge_start = ceil_idiv(-max(padding_start - used_start_sectors, 0), container.block_size)
-	enlarge_end = ceil_idiv(-max(padding_end - used_end_sectors, 0), container.block_size)
+	enlarge_start = ceil_idiv(-min(padding_start - used_start_sectors, 0), container.block_size)
+	enlarge_end = ceil_idiv(-min(padding_end - used_end_sectors, 0), container.block_size)
 	if enlarge_start or enlarge_end:
 		new_padding_start = padding_start + enlarge_start * container.block_size
 		new_padding_end = padding_end + enlarge_end * container.block_size
@@ -419,7 +419,7 @@ def command_format():
 		)
 		if args.no_part_table:
 			extra_opts = " ".join([
-				f'--expected-size={new_size}'
+				f'--expected-size={new_size}',
 				f'--padding-start={new_padding_start}',
 				f'--padding-end={new_padding_end}',
 			])
@@ -660,10 +660,11 @@ def command_open():
 	# we need to close our O_EXCL handle, or DM will be unable to open one.
 	# this is a bit hacky, but... we dup2() the non-O_EXCL FD into the (possibly)
 	# O_EXCL one (closing it) so that __release__() still has an FD to close
-	os.dup2(container.fd, container_exclfd, inheritable=False)
+	if container.fd != container_exclfd:
+		os.dup2(container.fd, container_exclfd, inheritable=False)
 
 	try:
-		run(['dmsetup', 'create', *dmsetup_args, '--', dm_name], check=True, input=dmsetup_table)
+		run(['dmsetup', 'create', *dmsetup_args, '--', dm_name], check=True, input=dmsetup_table.encode())
 	except (CalledProcessError, OSError) as exc:
 		raise RevdsetupError(f"Failed to create DM device ({exc}).") from exc
 
@@ -679,21 +680,21 @@ try:
 	container = BlockDev(args.device, read_only, 'container')
 	container_exclfd = container.reserve().__enter__()
 
+	payload_start = lambda: payload_end() - hd.used_chunks * hd.chunk_size
+	payload_end = lambda: hd_pos - hd.padding_sectors
+	max_volume_start = lambda: payload_start() - int(hd.use_sentinel)
+	first_used_block = lambda: max_volume_start() // container.block_size
+	def format_chunks(chunks: int):
+		return f'{chunks} chunks ({format_size_human(chunks*hd.chunk_size)})'
+	def format_blocks(blocks: int):
+		return f'{blocks} blocks ({format_size_human(blocks * container.block_size)})'
+
 	if args.command == 'format':
 		command_format()
 		exit()
 
 	hd_pos, hd = read_header()
 	volume_end = hd_pos + 1
-
-	payload_start = lambda: payload_end() - hd.used_chunks * hd.chunk_size
-	payload_end = lambda: hd_pos - hd.padding_sectors
-	max_volume_start = lambda: payload_end() - int(hd.use_sentinel)
-	first_used_block = lambda: max_volume_start() // container.block_size
-	def format_chunks(chunks: int):
-		return f'{chunks} chunks ({format_size_human(chunks*hd.chunk_size)})'
-	def format_blocks(blocks: int):
-		return f'{blocks} blocks ({format_size_human(blocks * container.block_size)})'
 
 	if args.command == 'info':
 		# careful: consistency checks have intentionally not been run yet at this point;
