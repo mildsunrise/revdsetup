@@ -1,0 +1,42 @@
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'format', 'test_drive.raw', '--migrate', '--chunk-size=16')
+error: The selected layout requires the partition to be enlarged by 1 blocks towards the left and 2 blocks towards the end, but --no-part-table was passed, so revdsetup will not edit the partition table for you. Enlarge the partition exactly as instructed and invoke this command again with extra options `--expected-size=48 --padding-start=8 --padding-end=8`. Keep in mind 'block' here is 4096 bytes, but your partition table editor might use different units.
+---
+
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'format', 'test_drive.raw', '--migrate', '--chunk-size=16', '--expected-size=80', '--padding-start=24', '--padding-end=24', '--label=test', '--uuid=c65d7d99-c122-436b-a851-181304b63b51')
+Formatted REVD volume with 4 chunks (32.00 KiB) of contents
+---
+
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'info', 'test_drive.raw')
+REVD volume:
+  Device block size: 8 sectors (4.00 KiB)
+  Header position:   sector 79
+
+  Chunk size:        16 sectors (8.00 KiB)
+  Use sentinel:      yes
+  Padding sectors:   7 sectors (3.50 KiB)
+
+  UUID:              c65d7d99-c122-436b-a851-181304b63b51
+  Label:             'test'
+  Inner type:        -
+
+  Contents size:     4 chunks (32.00 KiB)
+  Linear range:      3 chunks (24.00 KiB) @ chunk 0
+
+  First used block:  0
+  Contents storage:  sectors [8..72)
+
+---
+
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'open', '--', '/dev/loop0', 'reversed_test_drive')
+---
+
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'resize', 'test_drive.raw', '--grow')
+Contents size is currently 4 chunks (32.00 KiB). Setting to 6 chunks (48.00 KiB) (grow by 2 chunks (16.00 KiB)).
+Writing header...
+Shrinking partition by 1 blocks (4.00 KiB)...
+The passed device now contains 1 unused blocks at the start. It should be shrunk by that amount from the left (leaving it at a size of 112 sectors (56.00 KiB)) but --no-part-table was passed, so revdsetup will not edit the partition table for you. Manually shrink the partition as instructed. Keep in mind 'block' here is 4096 bytes, but your partition table editor might use different units.
+---
+
+running revdsetup with args: ('--block-size=8', '--no-part-table', 'open', '--readonly', '--', '/dev/loop0', 'reversed_test_drive')
+---
+
