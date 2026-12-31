@@ -203,33 +203,35 @@ class BlockDev:
 		if role == 'container':
 			self.drive_loaded = False
 
+	def _reserve_open(self):
+		try:
+			# for read only operations we don't care about O_EXCL; that's mostly used
+			# to detect kernel users, which have no reason to write to the metadata
+			if not self.read_only and self.role != 'drive':
+				return os.open(f'/dev/fd/{self.fd}', self.open_flags | os.O_EXCL)
+		except OSError as exc:
+			if exc.errno == errno.EBUSY:
+				reason = f'{self.label} already in use'
+				if self.role == 'container' and not args.force_open:
+					reason += ' (note that revdsetup does not yet support online operations)'
+			else:
+				reason = f'Failed to reopen {self.label} exclusively: {exc}'
+			if args.force_open:
+				warning(f'{reason}; proceeding anyway (--force-open)')
+			else:
+				raise RevdsetupError(reason) from exc
+
 	@contextmanager
 	def reserve(self):
 		with lock_file(self.fd, self.label, exclusive=not self.read_only):
 			self.warn_lsof()
 
-			fd, do_close = self.fd, False
+			excl_fd = self._reserve_open()
 			try:
-				# for read only operations we don't care about O_EXCL; that's mostly used
-				# to detect kernel users, which have no reason to write to the metadata
-				if not self.read_only and self.role != 'drive':
-					fd, do_close = os.open(f'/dev/fd/{fd}', self.open_flags | os.O_EXCL), True
-			except OSError as exc:
-				if exc.errno == errno.EBUSY:
-					reason = f'{self.label} already in use'
-					if self.role == 'container' and not args.force_open:
-						reason += ' (note that revdsetup does not yet support online operations)'
-				else:
-					reason = f'Failed to reopen {self.label} exclusively: {exc}'
-				if args.force_open:
-					warning(f'{reason}; proceeding anyway (--force-open)')
-				else:
-					raise RevdsetupError(reason) from exc
-			try:
-				yield fd
+				yield (excl_fd if excl_fd != None else self.fd)
 			finally:
-				if do_close:
-					os.close(fd)
+				if excl_fd != None:
+					os.close(excl_fd)
 
 	def warn_lsof(self):
 		if sys.platform != 'linux' or args.no_lsof:
