@@ -616,12 +616,7 @@ def command_resize():
 
 		shrink_partition()
 
-def command_open():
-	if not container.isbdev:
-		raise RevdsetupError("The `open` command doesn't work on regular files (yet), please set it up as a loop device and pass that device instead") # FIXME
-
-	dm_name: str = args.name
-
+def build_dm_table():
 	targets= [
 		(True, hd.linear_region_start, hd.linear_region_start),
 		(False, min(hd.linear_region_end, hd.mapped_size), hd.linear_region_end),
@@ -647,13 +642,21 @@ def command_open():
 
 		offset += size
 
+	return ''.join(' '.join(map(str, [*p, *a])) + '\n' for *p, a in dm_targets)
+
+def command_open():
+	if not container.isbdev:
+		raise RevdsetupError("The `open` command doesn't work on regular files (yet), please set it up as a loop device and pass that device instead") # FIXME
+
+	dm_name: str = args.name
+
 	dm_uuid = f'reversed-{hd.uuid}'
 	if hd.label:
 		# FIXME: better sanitization?
 		dm_label = ''.join(x for x in hd.label if x.isascii() and x.isprintable())
 		dm_uuid += f'-{dm_label}'
 
-	dmsetup_table = ''.join(' '.join(map(str, [*p, *a])) + '\n' for *p, a in dm_targets)
+	dmsetup_table = build_dm_table()
 	dmsetup_args = ['--uuid', dm_uuid]
 	if args.readonly: dmsetup_args += ['--readonly']
 
