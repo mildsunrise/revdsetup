@@ -29,6 +29,8 @@ The actual details are a bit more complicated. Many storage controllers have rea
 
 **Moving to another drive.** It's not a good idea to copy the blocks that make up a REVD volume to another drive; the drives could have different block sizes, you may be copying useless blocks if the volume is in the middle of a resize, etc. Instead, format a new REVD volume at the target disk, open both REVD volumes, and copy the contents over.
 
+**Platform integration.** See `extra/` for a number of patches and modules that enhance integration of revdsetup with other tools and OSes. Currently there's a nixpkgs package and a NixOS module to open REVD volumes as part of the boot process.
+
 ## Install / status
 
 Although revdsetup does most of the work in userspace, it does require a small addition to the kernel for the hot path: a `reversed` device-mapper target that works much like [`linear`](https://docs.kernel.org/admin-guide/device-mapper/linear.html) but exposes the blocks in reversed order. I think this target is simple and has some uses beyond revdsetup, so ideally I'd try to see if upstream is willing to take it in... but for now, you can find the kernel patch in `dm-reversed.patch`. <!-- FIXME --> It should be possible to offer it as an out-of-tree module, which should be easier to install, but it hasn't been done yet.
