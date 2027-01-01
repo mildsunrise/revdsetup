@@ -26,7 +26,7 @@ def open_revd(dev_fname: str, dm_name: str, readonly: bool=False):
 os.chdir(os.path.dirname(__file__))
 
 def run_revdsetup(*args: str, exp_code: int = 0):
-	args = '--block-size=8', '--no-part-table', *args
+	args = '--block-size=8', '--no-part-table', '--yes-lose-data', *args
 	print('running revdsetup with args:', args, flush=True)
 	out = run(['../revdsetup/main.py', *args])
 	assert out.returncode == exp_code, f'return code: {out.returncode}'
@@ -70,3 +70,7 @@ with attach_loop_device(D_FILE) as loopdev, open_revd(loopdev, DM_NAME, readonly
 		ORIG_CONTENTS3 = f.read()
 		assert ORIG_CONTENTS3.startswith(ORIG_CONTENTS2)
 		assert len(ORIG_CONTENTS3) == len(ORIG_CONTENTS2) + (4096 * 4)
+	run_revdsetup('resize', loopdev, '--size', str(8 * 7))
+	with open(dm_dev, 'rb') as f:
+		assert f.read() == ORIG_CONTENTS2
+	open(dm_dev, 'wb')

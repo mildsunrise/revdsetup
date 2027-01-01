@@ -83,6 +83,48 @@ def check_dm_env():
 			"'revdsetup open' requires the kernel to be compiled with support for the 'reversed' DM target."
 		) from exc
 
+def rdev_to_dmsetup_args(rdev: int):
+	return '-j', str(rdev>>8), '-m', str(rdev&0xFF)
+
+def dm_list_devices():
+	try:
+		out = run(['dmsetup', 'info', '-c', '--noheadings', '-o', 'devno'], check=True, stdout=PIPE, text=True)
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to list DM devices ({exc}).") from exc
+	return list(map(parse_rdev, out.stdout.splitlines()))
+
+def dm_get_property(rdev: int, prop: str):
+	try:
+		out = run(['dmsetup', 'info', '-c', '--noheadings', '-o', prop, *rdev_to_dmsetup_args(rdev)], check=True, stdout=PIPE, text=True)
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to get UUID of DM device ({exc}).") from exc
+	return out.stdout.rstrip()
+
+def dm_get_deps(rdev: int):
+	try:
+		out = run(['dmsetup', 'deps', *rdev_to_dmsetup_args(rdev)], check=True, stdout=PIPE, text=True)
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to list DM device dependencies ({exc}).") from exc
+	deps = safe_fullmatch(r'\d+ dependencies\t:((?: \(\d+, \d+\))*)\n', out.stdout).group(1)
+	rdevs: list[int] = []
+	while deps:
+		major, minor, deps = safe_fullmatch(r' \((\d+), (\d+)\)(.*)', deps).groups()
+		assert int(minor) < 0x100
+		rdevs.append(int(major) << 8 | int(minor))
+	return rdevs
+
+def dm_get_table(rdev: int):
+	try:
+		return run(['dmsetup', 'table', *rdev_to_dmsetup_args(rdev)], check=True, stdout=PIPE, text=True).stdout
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to list DM device dependencies ({exc}).") from exc
+
+def fmt_dm_dev(rdev: int):
+	try:
+		return dm_get_property(rdev, 'name')
+	except RevdsetupError:
+		return fmt_rdev(rdev)
+
 def fmt_rdev(x: int):
 	return f'{x>>8}:{x&0xFF}'
 def parse_rdev(x: str):
@@ -208,27 +250,31 @@ class BlockDev:
 			# for read only operations we don't care about O_EXCL; that's mostly used
 			# to detect kernel users, which have no reason to write to the metadata
 			if not self.read_only and self.role != 'drive':
-				return os.open(f'/dev/fd/{self.fd}', self.open_flags | os.O_EXCL)
+				return os.open(f'/dev/fd/{self.fd}', self.open_flags | os.O_EXCL), None
 		except OSError as exc:
 			if exc.errno == errno.EBUSY:
 				reason = f'{self.label} already in use'
-				if self.role == 'container' and not args.force_open:
-					reason += ' (note that revdsetup does not yet support online operations)'
+				try:
+					if dm_dev := self.open_revd_dev():
+						return None, dm_dev
+				except RevdsetupError as exc:
+					raise RevdsetupError(f'{self.label} already in use, and trying to find open DM device failed: {exc.message}') from exc
 			else:
 				reason = f'Failed to reopen {self.label} exclusively: {exc}'
 			if args.force_open:
 				warning(f'{reason}; proceeding anyway (--force-open)')
 			else:
 				raise RevdsetupError(reason) from exc
+		return None, None
 
 	@contextmanager
 	def reserve(self):
 		with lock_file(self.fd, self.label, exclusive=not self.read_only):
 			self.warn_lsof()
 
-			excl_fd = self._reserve_open()
+			excl_fd, dm_dev = self._reserve_open()
 			try:
-				yield (excl_fd if excl_fd != None else self.fd)
+				yield (excl_fd if excl_fd != None else self.fd), dm_dev
 			finally:
 				if excl_fd != None:
 					os.close(excl_fd)
@@ -257,6 +303,24 @@ class BlockDev:
 		if self.role == 'drive':
 			warn_text += " Make sure NOT to overwrite the partition table with an older copy, as this would effectively undo revdsetup's changes and possibly result in loss of data."
 		warning(warn_text)
+
+	def open_revd_dev(self):
+		if args.force_open: return
+		if not (self.role == 'container' and self.isbdev): return
+		if sys.platform != 'linux': return
+
+		dmdevs = dm_list_devices()
+		dmdevs = [ d for d in dmdevs if self.stats.st_rdev in dm_get_deps(d) ]
+		if not dmdevs: return
+		if len(dmdevs) > 1:
+			raise RevdsetupError(f'Found {len(dmdevs)} DM devices using {self.label}.')
+		dmdev, = dmdevs
+
+		dmuuid = dm_get_property(dmdev, 'uuid')
+		if not dmuuid.startswith('REVD-'):
+			raise RevdsetupError(f"Found a DM device using {self.label}, but it's not ours")
+
+		return dmdev
 
 	def open_whole_drive(self):
 		'''
@@ -350,6 +414,8 @@ def write_header():
 		raise RevdsetupError(f'Failed to write header block(s): {exc}') from exc
 
 def command_format():
+	if container_dmdev != None:
+		raise RevdsetupError(f"{container.label} is an open REVD volume ({fmt_dm_dev(container_dmdev)}).")
 	if args.expected_size != None and container.size != args.expected_size:
 		raise RevdsetupError(
 			f"The passed device's size ({container.size} sectors) does not match --expected-size. "
@@ -467,6 +533,7 @@ def command_format():
 	)
 	hd.normalize() # linear_region_size might be 1
 	write_header()
+	print(f'Formatted REVD volume with {format_chunks(hd.mapped_size)} of contents', flush=True)
 
 	# TODO: if a partition table update remains, fsync container device(s), then write partition table + close all partition devices + refresh them
 
@@ -517,9 +584,12 @@ def command_resize():
 	size = size_to_payload_chunks(size)
 
 	header_flush_pending = False
+	table_flush_pending = False
+	is_shrink = False
 	if size != hd.mapped_size:
 		diff = format_chunks(abs(hd.mapped_size - size))
-		if size < hd.mapped_size:
+		is_shrink = size < hd.mapped_size
+		if is_shrink:
 			statement = f"shrink by {diff}"
 		else:
 			statement = f"grow by {diff}"
@@ -529,6 +599,13 @@ def command_resize():
 		hd.mapped_size = size
 		hd.normalize()
 		header_flush_pending = True
+
+	# unconditionally load and swap the table in a resize, to complete failed operations
+	load_dm_table()
+	table_flush_pending = True
+	if is_shrink:
+		swap_dm_table()
+		table_flush_pending = False
 
 	if first_used_block() < 0:
 		print(f"Growing partition by {format_blocks(-first_used_block())}...")
@@ -548,6 +625,10 @@ def command_resize():
 			write_header()
 		header_flush_pending = False
 
+	if table_flush_pending:
+		swap_dm_table(flush=False)
+		table_flush_pending = False
+
 	def shrink_partition():
 		if not (first_used_block() > 0): return
 		print(f"Shrinking partition by {format_blocks(first_used_block())}...")
@@ -566,7 +647,9 @@ def command_resize():
 		raise RevdsetupError("Partition table editing not implemented yet, please pass --no-part-table for now") # TODO
 
 	def do_move():
-		nonlocal header_flush_pending
+		nonlocal header_flush_pending, table_flush_pending
+		if container_dmdev != None:
+			raise RevdsetupError(f"Online data move not yet implemented; try again with the volume closed.")
 		total_sectors = moved_chunks * hd.chunk_size
 		moved_sectors = 0
 		old_linear_region = hd.linear_region_start, hd.linear_region_size
@@ -646,13 +729,34 @@ def build_dm_table():
 
 	return ''.join(' '.join(map(str, [*p, *a])) + '\n' for *p, a in dm_targets)
 
+def load_dm_table():
+	if container_dmdev == None: return
+	common_args = rdev_to_dmsetup_args(container_dmdev)
+	load_args = [*common_args, *(['--readonly'] if container_dmdev_ro else [])]
+	dm_table = build_dm_table().encode()
+	try:
+		run(['dmsetup', 'load', *load_args], check=True, input=dm_table)
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to load new table: {exc}") from exc
+
+def swap_dm_table(flush: bool = True):
+	if container_dmdev == None: return
+	common_args = rdev_to_dmsetup_args(container_dmdev)
+	resume_args = [*common_args, *([] if flush else ['--noflush', '--nolockfs'])]
+	try:
+		run(['dmsetup', 'resume', *resume_args], check=True)
+	except CalledProcessError as exc:
+		raise RevdsetupError(f"Failed to activate new table: {exc}") from exc
+
 def command_open():
 	if not container.isbdev:
 		raise RevdsetupError("The `open` command doesn't work on regular files (yet), please set it up as a loop device and pass that device instead") # FIXME
+	if container_dmdev != None:
+		raise RevdsetupError(f"{container.label} is already open ({fmt_dm_dev(container_dmdev)}).")
 
 	dm_name: str = args.name
 
-	dm_uuid = f'reversed-{hd.uuid}'
+	dm_uuid = f'REVD-{str(hd.uuid).replace("-", "")}'
 	if hd.label:
 		# FIXME: better sanitization?
 		dm_label = ''.join(x for x in hd.label if x.isascii() and x.isprintable())
@@ -683,7 +787,7 @@ try:
 		(args.command == 'info') or \
 		(args.command == 'resize' and args.dry_run)
 	container = BlockDev(args.device, read_only, 'container')
-	container_exclfd = container.reserve().__enter__()
+	container_exclfd, container_dmdev = container.reserve().__enter__()
 
 	payload_start = lambda: payload_end() - hd.used_chunks * hd.chunk_size
 	payload_end = lambda: hd_pos - hd.padding_sectors
@@ -700,6 +804,10 @@ try:
 
 	hd_pos, hd = read_header()
 	volume_end = hd_pos + 1
+	if container_dmdev != None:
+		if (current_table := dm_get_table(container_dmdev)) != build_dm_table():
+			warning("Currently loaded table doesn't match volume state. This is dangerous.")
+		container_dmdev_ro = 'r' in dm_get_property(container_dmdev, 'attr')
 
 	if args.command == 'info':
 		# careful: consistency checks have intentionally not been run yet at this point;

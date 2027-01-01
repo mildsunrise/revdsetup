@@ -40,3 +40,11 @@ The passed device now contains 1 unused blocks at the start. It should be shrunk
 running revdsetup with args: ('--block-size=8', '--no-part-table', 'open', '--readonly', '--', '/dev/loop0', 'reversed_test_drive')
 ---
 
+running revdsetup with args: ('--block-size=8', '--no-part-table', '--yes-lose-data', 'resize', '/dev/loop0', '--size', '56')
+Contents size is currently 6 chunks (48.00 KiB). Setting to 4 chunks (32.00 KiB) (shrink by 2 chunks (16.00 KiB)).
+The last 2 chunks (16.00 KiB) of data stored in the virtual device WILL BE LOST. (yes)
+Writing header...
+Shrinking partition by 5 blocks (20.00 KiB)...
+The passed device now contains 5 unused blocks at the start. It should be shrunk by that amount from the left (leaving it at a size of 80 sectors (40.00 KiB)) but --no-part-table was passed, so revdsetup will not edit the partition table for you. Manually shrink the partition as instructed. Keep in mind 'block' here is 4096 bytes, but your partition table editor might use different units.
+---
+

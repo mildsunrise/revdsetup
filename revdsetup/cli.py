@@ -30,8 +30,11 @@ parser = argparse.ArgumentParser(
     allow_abbrev=False)
 
 parser.add_argument('--force-open', action='store_true',
-    help="(Dangerous!) Operate on devices even if they're known to be in use by something else, "
-         "and skip acquiring locks in those cases.\n")
+    help="(DANGER!) Operate on devices even if they're known to be in use by something else, "
+         "and skip acquiring locks in those cases. "
+         "When passed, revdsetup always pretends the volume isn't open (thus treating the "
+         "operation as an offline one, which could leave the installed mappings out of sync "
+         "with the state of the volume!).\n")
 
 parser.add_argument('-N', "--no-part-table", action='store_true',
     help="When this option is used, revdsetup will never manipulate or even look at "
