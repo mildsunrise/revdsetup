@@ -58,7 +58,9 @@ def format_size(sectors: int):
 	return f'{sectors} sectors ({format_size_human(sectors)})'
 
 def lose_data_prompt(statement: str):
-	if args.yes_lose_data: return
+	if args.yes_lose_data:
+		print(f"{statement} (yes)")
+		return
 	answer = input(f"{statement}. Type 'yes' to confirm: ")
 	if answer == 'yes': return
 	print('Operation aborted.', file=sys.stderr)
