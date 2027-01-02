@@ -2,7 +2,7 @@
 let
   cfg = config.boot.initrd.revd;
 
-  revdsetupService = { name, device, auto, required }: let
+  revdsetupService = { name, device, auto, required, readonly }: let
     escapedName = utils.escapeSystemdPath name; # FIXME: not the exact function we need... path normalization should be skipped
     upstreamDevice = "${utils.escapeSystemdPath device}.device";
     escapedMapperPath = utils.escapeSystemdPath "/dev/mapper/${name}";
@@ -24,8 +24,10 @@ let
       serviceConfig.RemainAfterExit = true;
       serviceConfig.TimeoutSec = "infinity";
       enableDefaultPath = false;
-      serviceConfig.ExecStart = utils.escapeSystemdExecArgs [ (lib.getExe cfg.package) "open" device name ];
-      serviceConfig.ExecStop = utils.escapeSystemdExecArgs [ "${pkgs.lvm2}/bin/dmsetup" "remove" name ];
+      serviceConfig.ExecStart = utils.escapeSystemdExecArgs
+        ([ (lib.getExe cfg.package) "open" device name ] ++ lib.optional readonly "--readonly");
+      serviceConfig.ExecStop = utils.escapeSystemdExecArgs
+        [ "${pkgs.lvm2}/bin/dmsetup" "remove" name ];
     };
     requirement = lib.optional auto {
       ${if required then "wantedBy" else "requiredBy"} = [ cfg.target ];
@@ -77,6 +79,11 @@ in
             type = lib.types.bool;
             default = true;
             description = "Whether successful open of this volume is required for boot";
+          };
+          readonly = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Whether the volume is opened in read-only mode";
           };
         };
       }));
