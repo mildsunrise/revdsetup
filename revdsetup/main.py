@@ -148,9 +148,7 @@ def lock_file(fd: int, label: str, exclusive: bool):
 			return True
 		except BlockingIOError as exc:
 			assert exc.errno == errno.EWOULDBLOCK
-		if not exclusive:
-			warning(f'{label} is locked by another task.')
-		elif args.force_open:
+		if args.force_open:
 			warning(f'{label} is locked by another task; proceeding anyway without a lock (--force-open).')
 		else:
 			print(f'{label} is locked by another task, waiting for it to finish...', flush=True, file=sys.stderr)
